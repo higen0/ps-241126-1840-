@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useState } from 'react';
 import {
   AlignCenterHorizontal,
   AlignCenterVertical,
@@ -128,7 +128,9 @@ import {
 } from '../utils/svgImport';
 import { hasAnyCustomViews } from '../utils/svgRepresentationRenderer';
 import { ColorMaterialPicker } from './ColorMaterialPicker';
-import { LightingEditorModal } from './LightingEditorModal';
+const LightingEditorModal = lazy(() =>
+  import('./LightingEditorModal').then((m) => ({ default: m.LightingEditorModal }))
+);
 import { MetricInput, NumberField } from './MetricInput';
 import {
   HostRailingIntegrationSection,
@@ -151,6 +153,12 @@ import {
   LockToggleButton,
   ResizeAnchorSelector,
 } from './inspector/InspectorPrimitives';
+import { BacksplashInspectorSection } from './inspector/BacksplashInspectorSection';
+import {
+  flipWallBacksplashes,
+  remapBacksplashesOnWallResize,
+  remapBacksplashesOnWallSplit,
+} from '../utils/materialPattern';
 
 interface PropertiesInspectorProps {
   level: Level;
@@ -271,6 +279,7 @@ export const PropertiesInspector: React.FC<PropertiesInspectorProps> = ({
     const archIds = selection.filter((s) => s.kind === 'arch').map((s) => s.id);
     const curtainIds = selection.filter((s) => s.kind === 'curtain').map((s) => s.id);
     const personIds = selection.filter((s) => s.kind === 'person').map((s) => s.id);
+    const backsplashIds = selection.filter((s) => s.kind === 'backsplash').map((s) => s.id);
 
     const selectedWalls = level.walls.filter((w) => wallIds.includes(w.id));
     const selectedFurn = level.furniture.filter((f) => furnIds.includes(f.id));
@@ -279,6 +288,7 @@ export const PropertiesInspector: React.FC<PropertiesInspectorProps> = ({
     const selectedArch = level.archElements.filter((a) => archIds.includes(a.id));
     const selectedCurtains = level.curtains.filter((c) => curtainIds.includes(c.id));
     const selectedPeople = level.people.filter((p) => personIds.includes(p.id));
+    const selectedBacksplashes = (level.backsplashes ?? []).filter((b) => backsplashIds.includes(b.id));
 
     const kindsPresent = new Set(selection.map((s) => s.kind));
     const singleKind = kindsPresent.size === 1 ? selection[0].kind : 'mixed';
@@ -387,6 +397,7 @@ export const PropertiesInspector: React.FC<PropertiesInspectorProps> = ({
       if (s.kind === 'furniture') return level.furniture.find((f) => f.id === s.id)?.locked;
       if (s.kind === 'person') return level.people.find((p) => p.id === s.id)?.locked;
       if (s.kind === 'arch') return level.archElements.find((a) => a.id === s.id)?.locked;
+      if (s.kind === 'backsplash') return (level.backsplashes ?? []).find((b) => b.id === s.id)?.locked;
       return false;
     });
 
@@ -399,6 +410,7 @@ export const PropertiesInspector: React.FC<PropertiesInspectorProps> = ({
       const fSet = new Set(furnIds);
       const pSet = new Set(personIds);
       const aSet = new Set(archIds);
+      const bSet = new Set(backsplashIds);
 
       onUpdateLevel(
         (lvl) => ({
@@ -410,6 +422,7 @@ export const PropertiesInspector: React.FC<PropertiesInspectorProps> = ({
           furniture: lvl.furniture.map((f) => (fSet.has(f.id) ? { ...f, locked: nextLock } : f)),
           people: lvl.people.map((p) => (pSet.has(p.id) ? { ...p, locked: nextLock } : p)),
           archElements: lvl.archElements.map((a) => (aSet.has(a.id) ? { ...a, locked: nextLock } : a)),
+          backsplashes: (lvl.backsplashes ?? []).map((b) => (bSet.has(b.id) ? { ...b, locked: nextLock } : b)),
         }),
         false,
         true,
@@ -425,6 +438,7 @@ export const PropertiesInspector: React.FC<PropertiesInspectorProps> = ({
     if (selectedArch.length) summaryParts.push(`${selectedArch.length} arch`);
     if (selectedCurtains.length) summaryParts.push(`${selectedCurtains.length} curtains`);
     if (selectedPeople.length) summaryParts.push(`${selectedPeople.length} figures`);
+    if (selectedBacksplashes.length) summaryParts.push(`${selectedBacksplashes.length} backsplashes`);
 
     const batchUpdateWalls = (patch: Partial<Wall>, label: string) => {
       const set = new Set(wallIds);
@@ -435,6 +449,11 @@ export const PropertiesInspector: React.FC<PropertiesInspectorProps> = ({
             ...lvl,
             walls: nextWalls,
             furniture: propagateWallAttachments(lvl.furniture, nextWalls, set),
+            backsplashes: remapBacksplashesOnWallResize(
+              lvl.backsplashes ?? [],
+              lvl.walls,
+              nextWalls
+            ),
           };
         },
         false,
@@ -1616,6 +1635,10 @@ export const PropertiesInspector: React.FC<PropertiesInspectorProps> = ({
             ...lvl,
             walls: nextWalls,
             furniture: propagateWallAttachments(lvl.furniture, nextWalls, new Set([wall.id])),
+            backsplashes:
+              patch.heightMm !== undefined
+                ? remapBacksplashesOnWallResize(lvl.backsplashes ?? [], lvl.walls, nextWalls)
+                : lvl.backsplashes,
           };
         },
         recompute,
@@ -1666,6 +1689,11 @@ export const PropertiesInspector: React.FC<PropertiesInspectorProps> = ({
                   }
                 : a;
             }),
+            backsplashes: remapBacksplashesOnWallResize(
+              lvl.backsplashes ?? [],
+              lvl.walls,
+              nextWalls
+            ),
           };
         },
         true,
@@ -1764,6 +1792,15 @@ export const PropertiesInspector: React.FC<PropertiesInspectorProps> = ({
                         nextWalls,
                         new Set([split.walls[0].id, split.walls[1].id])
                       ),
+                      backsplashes: remapBacksplashesOnWallSplit(
+                        lvl.backsplashes ?? [],
+                        wall.id,
+                        split.walls[0].id,
+                        split.walls[1].id,
+                        split.tSplit,
+                        arcLenMm,
+                        wall.heightMm
+                      ),
                     };
                   },
                   true,
@@ -1795,7 +1832,18 @@ export const PropertiesInspector: React.FC<PropertiesInspectorProps> = ({
                 type="button"
                 onClick={() =>
                   onUpdateLevel(
-                    (lvl) => ({ ...lvl, walls: healNearWallGaps(lvl.walls, 260).walls }),
+                    (lvl) => {
+                      const nextWalls = healNearWallGaps(lvl.walls, 260).walls;
+                      return {
+                        ...lvl,
+                        walls: nextWalls,
+                        backsplashes: remapBacksplashesOnWallResize(
+                          lvl.backsplashes ?? [],
+                          lvl.walls,
+                          nextWalls
+                        ),
+                      };
+                    },
                     true,
                     true,
                     'Reconnect Wall Corners'
@@ -2085,7 +2133,25 @@ export const PropertiesInspector: React.FC<PropertiesInspectorProps> = ({
                     <button
                       type="button"
                       data-testid="flip-wall-face-btn"
-                      onClick={() => updateWall(flipWallFace(wall), false, 'Flip Wall Face')}
+                      onClick={() => {
+                        if (wall.locked) return;
+                        onUpdateLevel(
+                          (lvl) => ({
+                            ...lvl,
+                            walls: lvl.walls.map((w) =>
+                              w.id === wall.id ? { ...w, ...flipWallFace(w) } : w
+                            ),
+                            backsplashes: flipWallBacksplashes(
+                              lvl.backsplashes ?? [],
+                              wall.id,
+                              arcLenMm
+                            ),
+                          }),
+                          false,
+                          true,
+                          'Flip Wall Face'
+                        );
+                      }}
                       title="Reverse wall face orientation and swap Inner/Outer surface materials without moving the wall"
                       className="px-2 py-0.5 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 flex items-center gap-1 text-[10px] font-medium shrink-0 cursor-pointer"
                     >
@@ -3744,12 +3810,14 @@ export const PropertiesInspector: React.FC<PropertiesInspectorProps> = ({
                 </div>
 
                 {lightingModalOpen && (
-                  <LightingEditorModal
-                    furn={furn}
-                    settings={settings}
-                    onUpdateFurn={updateFurn}
-                    onClose={() => setLightingModalOpen(false)}
-                  />
+                  <Suspense fallback={null}>
+                    <LightingEditorModal
+                      furn={furn}
+                      settings={settings}
+                      onUpdateFurn={updateFurn}
+                      onClose={() => setLightingModalOpen(false)}
+                    />
+                  </Suspense>
                 )}
               </InspectorSection>
             );
@@ -4721,6 +4789,25 @@ export const PropertiesInspector: React.FC<PropertiesInspectorProps> = ({
           />
         </div>
       </div>
+    );
+  }
+
+  // ==================== BACKSPLASH INSPECTOR ====================
+  if (primary.kind === 'backsplash') {
+    const bs = (level.backsplashes ?? []).find((b) => b.id === primary.id);
+    if (!bs) return null;
+    return (
+      <BacksplashInspectorSection
+        backsplash={bs}
+        level={level}
+        settings={settings}
+        recentColors={recentColors}
+        onUpdateLevel={onUpdateLevel}
+        onDeleteSelected={onDeleteSelected}
+        onAddRecentColor={onAddRecentColor}
+        onActivateEyedropper={onActivateEyedropper}
+        onConstraintError={onConstraintError}
+      />
     );
   }
 

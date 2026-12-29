@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
@@ -75,7 +75,9 @@ import type {
   ConcreteGraphicsPresetId,
   GraphicsSettings,
 } from '../utils/graphicsSettings';
-import { GraphicsSettingsPanel } from './GraphicsSettingsPanel';
+const GraphicsSettingsPanel = lazy(() =>
+  import('./GraphicsSettingsPanel').then((m) => ({ default: m.GraphicsSettingsPanel }))
+);
 
 function getEffectiveFovDeg(preset: CameraPreset, baseFovDeg: number): number {
   return preset === 'walkthrough'
@@ -3306,14 +3308,16 @@ export const Viewport3D: React.FC<Viewport3DProps> = ({
                 onPointerDown={(e) => e.stopPropagation()}
                 className="absolute right-0 top-full mt-1.5 w-[360px] max-w-[92vw] bg-white/95 dark:bg-slate-900/95 border border-slate-200 dark:border-slate-800 rounded-lg shadow-2xl z-30 overflow-hidden"
               >
-                <GraphicsSettingsPanel
-                  graphics={graphicsSettings}
-                  onSelectPreset={onSelectGraphicsPreset}
-                  onUpdateSetting={onUpdateGraphicsSettings}
-                  onReset={onResetGraphicsSettings}
-                  variant="popover"
-                  onClose={() => setShowGraphicsPopover(false)}
-                />
+                <Suspense fallback={null}>
+                  <GraphicsSettingsPanel
+                    graphics={graphicsSettings}
+                    onSelectPreset={onSelectGraphicsPreset}
+                    onUpdateSetting={onUpdateGraphicsSettings}
+                    onReset={onResetGraphicsSettings}
+                    variant="popover"
+                    onClose={() => setShowGraphicsPopover(false)}
+                  />
+                </Suspense>
               </div>
             )}
           </div>

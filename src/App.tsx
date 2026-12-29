@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
 import {
   Box,
   Check,
@@ -44,15 +44,30 @@ import { HomePage } from './components/HomePage';
 import { LeftPanelSection, LeftSidebar } from './components/LeftSidebar';
 import { PropertiesInspector } from './components/PropertiesInspector';
 import { Canvas2D } from './components/Canvas2D';
-import { Viewport3D } from './components/Viewport3D';
-import { WallCutThroughViewer } from './components/WallCutThroughViewer';
 import { HistoryPanel } from './components/HistoryPanel';
 import { FloatingToolbox } from './components/FloatingToolbox';
 import { BottomToolbar } from './components/BottomToolbar';
-import { CustomFurnitureModal } from './components/CustomFurnitureModal';
-import { ImporterModal } from './components/ImporterModal';
-import { SettingsModal } from './components/SettingsModal';
-import { SvgRepresentationEditorModal } from './components/SvgRepresentationEditorModal';
+
+const Viewport3D = lazy(() =>
+  import('./components/Viewport3D').then((m) => ({ default: m.Viewport3D }))
+);
+const WallCutThroughViewer = lazy(() =>
+  import('./components/WallCutThroughViewer').then((m) => ({ default: m.WallCutThroughViewer }))
+);
+const CustomFurnitureModal = lazy(() =>
+  import('./components/CustomFurnitureModal').then((m) => ({ default: m.CustomFurnitureModal }))
+);
+const ImporterModal = lazy(() =>
+  import('./components/ImporterModal').then((m) => ({ default: m.ImporterModal }))
+);
+const SettingsModal = lazy(() =>
+  import('./components/SettingsModal').then((m) => ({ default: m.SettingsModal }))
+);
+const SvgRepresentationEditorModal = lazy(() =>
+  import('./components/SvgRepresentationEditorModal').then((m) => ({
+    default: m.SvgRepresentationEditorModal,
+  }))
+);
 import {
   exportDataUrlPng,
   exportProjectJson,
@@ -61,7 +76,7 @@ import {
   printArchitecturalSheet,
 } from './utils/exportProject';
 import { exportLevelAs3D, Export3DFormat } from './utils/export3d';
-import { matchKeybindAction } from './utils/keybinds';
+import { formatKeyLabel, matchKeybindAction } from './utils/keybinds';
 import { subscribeAssetLoaded } from './utils/assetStore';
 import {
   computeFurnitureRepresentationAsync,
@@ -201,6 +216,44 @@ export default function App() {
     return () => ro.disconnect();
   }, [showHome]);
 
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    let cancelled = false;
+    const prefetch = () => {
+      if (cancelled) return;
+      void import('./components/Viewport3D');
+      void import('./components/WallCutThroughViewer');
+    };
+
+    type IdleWindow = Window & {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+      cancelIdleCallback?: (id: number) => void;
+    };
+    const win = window as IdleWindow;
+    let idleId: number | undefined;
+    let timerId: number | undefined;
+
+    const rafId = window.requestAnimationFrame(() => {
+      if (cancelled) return;
+      if (typeof win.requestIdleCallback === 'function') {
+        idleId = win.requestIdleCallback(prefetch, { timeout: 2000 });
+      } else {
+        timerId = window.setTimeout(prefetch, 2000);
+      }
+    });
+
+    return () => {
+      cancelled = true;
+      window.cancelAnimationFrame(rafId);
+      if (idleId !== undefined && typeof win.cancelIdleCallback === 'function') {
+        win.cancelIdleCallback(idleId);
+      }
+      if (timerId !== undefined) {
+        window.clearTimeout(timerId);
+      }
+    };
+  }, []);
+
   const notify = useCallback((msg: string) => {
     setStatusNotice(msg);
     window.setTimeout(() => {
@@ -325,7 +378,8 @@ export default function App() {
         (e.key === 'Backspace' &&
           activeTool !== 'wall' &&
           activeTool !== 'wall_arc' &&
-          activeTool !== 'railing')
+          activeTool !== 'railing' &&
+          activeTool !== 'backsplash')
       ) {
         e.preventDefault();
         deleteSelected();
@@ -409,6 +463,9 @@ export default function App() {
         else if (action === 'wall_arc') setActiveTool('wall_arc');
         else if (action === 'split_wall') setActiveTool('split_wall');
         else if (action === 'chimney') setActiveTool('chimney');
+        else if (action === 'backsplash') {
+          if (viewMode === 'split') setActiveTool('backsplash');
+        }
         else if (action === 'door') {
           setPendingOpeningSpec({ category: 'door', subtype: 'single' });
           setActiveTool('door');
@@ -492,6 +549,12 @@ export default function App() {
     viewMode,
     cameraPreset,
   ]);
+
+  useEffect(() => {
+    if (viewMode !== 'split' && activeTool === 'backsplash') {
+      setActiveTool('select');
+    }
+  }, [viewMode, activeTool]);
 
   const placeFurnitureTemplate = useCallback(
     (tpl: CatalogTemplate) => {
@@ -1024,18 +1087,20 @@ export default function App() {
   };
 
   const settingsModalEl = settingsTab !== null && (
-    <SettingsModal
-      initialTab={settingsTab}
-      keybinds={keybinds}
-      settings={project.settings}
-      graphicsSettings={graphicsSettings}
-      onChangeKeybinds={updateKeybinds}
-      onUpdateSettings={updateSettings}
-      onSelectGraphicsPreset={selectGraphicsPreset}
-      onUpdateGraphicsSettings={updateGraphicsSettings}
-      onResetGraphicsSettings={resetGraphicsSettings}
-      onClose={() => setSettingsTab(null)}
-    />
+    <Suspense fallback={null}>
+      <SettingsModal
+        initialTab={settingsTab}
+        keybinds={keybinds}
+        settings={project.settings}
+        graphicsSettings={graphicsSettings}
+        onChangeKeybinds={updateKeybinds}
+        onUpdateSettings={updateSettings}
+        onSelectGraphicsPreset={selectGraphicsPreset}
+        onUpdateGraphicsSettings={updateGraphicsSettings}
+        onResetGraphicsSettings={resetGraphicsSettings}
+        onClose={() => setSettingsTab(null)}
+      />
+    </Suspense>
   );
 
   if (showHome) {
@@ -1080,7 +1145,9 @@ export default function App() {
             ? `Place ${activeTool === 'door' ? 'Door' : activeTool === 'window' ? 'Window' : 'Wall Arch'} — Click along any wall`
             : activeTool === 'chimney'
               ? 'Place Chimney — Click along a wall edge to snap flush'
-              : activeTool === 'railing'
+              : activeTool === 'backsplash'
+                ? 'Draw Backsplash — Click 4 corners A, B, C, D on the wall'
+                : activeTool === 'railing'
                 ? 'Draw Railing — Click path vertices (double-click or Enter to finish)'
                 : activeTool === 'measure_distance'
                   ? 'Measure Distance — Click two points on the plan'
@@ -1670,43 +1737,60 @@ export default function App() {
           {/* WALL VIEW TAB: ARCHITECTURAL WALL ELEVATION VIEWER */}
           {viewMode === 'split' && (
             <div className="relative w-full h-full min-w-0 overflow-hidden">
-              <WallCutThroughViewer
-                level={activeLevel}
-                settings={project.settings}
-                selection={selection}
-                onSelect={setSelection}
-                onUpdateLevel={updateActiveLevel}
-                onCommitDrag={commitDragStep}
-                onCancelDrag={cancelDragPreview}
-                onConstraintError={notify}
-                onToggleBlackAndWhite={() =>
-                  updateSettings({ blackAndWhite2d: !project.settings.blackAndWhite2d })
+              <Suspense
+                fallback={
+                  <div
+                    className={`w-full h-full ${
+                      project.settings.blackAndWhite2d
+                        ? 'bg-white'
+                        : 'bg-slate-100 dark:bg-slate-950'
+                    }`}
+                  />
                 }
-                hasClipboard={hasClipboard}
-                onDuplicateSelected={duplicateSelected}
-                onDeleteSelected={deleteSelected}
-                onPasteClipboard={pasteClipboard}
-              />
+              >
+                <WallCutThroughViewer
+                  level={activeLevel}
+                  settings={project.settings}
+                  selection={selection}
+                  activeTool={activeTool}
+                  onToolChange={setActiveTool}
+                  backsplashKeyLabel={formatKeyLabel(keybinds.backsplash)}
+                  onSelect={setSelection}
+                  onUpdateLevel={updateActiveLevel}
+                  onCommitDrag={commitDragStep}
+                  onCancelDrag={cancelDragPreview}
+                  onConstraintError={notify}
+                  onToggleBlackAndWhite={() =>
+                    updateSettings({ blackAndWhite2d: !project.settings.blackAndWhite2d })
+                  }
+                  hasClipboard={hasClipboard}
+                  onDuplicateSelected={duplicateSelected}
+                  onDeleteSelected={deleteSelected}
+                  onPasteClipboard={pasteClipboard}
+                />
+              </Suspense>
             </div>
           )}
 
           {/* 3D VIEWPORT (Camera & viewing only) */}
           {viewMode === '3d' && (
             <div className="relative w-full h-full min-w-0 overflow-hidden">
-              <Viewport3D
-                level={activeLevel}
-                settings={project.settings}
-                graphicsSettings={graphicsSettings}
-                cameraPreset={cameraPreset}
-                onCameraPresetChange={setCameraPreset}
-                onUpdateSettings={updateSettings}
-                onSelectGraphicsPreset={selectGraphicsPreset}
-                onUpdateGraphicsSettings={updateGraphicsSettings}
-                onResetGraphicsSettings={resetGraphicsSettings}
-                onCanvasReady={(fn) => {
-                  capture3dFnRef.current = fn;
-                }}
-              />
+              <Suspense fallback={<div className="w-full h-full bg-slate-100 dark:bg-slate-950" />}>
+                <Viewport3D
+                  level={activeLevel}
+                  settings={project.settings}
+                  graphicsSettings={graphicsSettings}
+                  cameraPreset={cameraPreset}
+                  onCameraPresetChange={setCameraPreset}
+                  onUpdateSettings={updateSettings}
+                  onSelectGraphicsPreset={selectGraphicsPreset}
+                  onUpdateGraphicsSettings={updateGraphicsSettings}
+                  onResetGraphicsSettings={resetGraphicsSettings}
+                  onCanvasReady={(fn) => {
+                    capture3dFnRef.current = fn;
+                  }}
+                />
+              </Suspense>
             </div>
           )}
 
@@ -1774,49 +1858,55 @@ export default function App() {
 
       {/* MODALS */}
       {showCustomBuilder && (
-        <CustomFurnitureModal
-          onClose={() => setShowCustomBuilder(false)}
-          onSaveAndPlace={(tpl, place) => {
-            addCustomTemplate(tpl);
-            if (place) placeFurnitureTemplate(tpl);
-            notify(`Saved "${tpl.name}" to My Library`);
-          }}
-        />
+        <Suspense fallback={null}>
+          <CustomFurnitureModal
+            onClose={() => setShowCustomBuilder(false)}
+            onSaveAndPlace={(tpl, place) => {
+              addCustomTemplate(tpl);
+              if (place) placeFurnitureTemplate(tpl);
+              notify(`Saved "${tpl.name}" to My Library`);
+            }}
+          />
+        </Suspense>
       )}
 
       {showImporter && (
-        <ImporterModal
-          onClose={() => setShowImporter(false)}
-          onImportTemplate={(tpl, place) => {
-            addCustomTemplate(tpl);
-            if (place) placeFurnitureTemplate(tpl);
-            notify(`Imported "${tpl.name}" to My Library`);
-          }}
-        />
+        <Suspense fallback={null}>
+          <ImporterModal
+            onClose={() => setShowImporter(false)}
+            onImportTemplate={(tpl, place) => {
+              addCustomTemplate(tpl);
+              if (place) placeFurnitureTemplate(tpl);
+              notify(`Imported "${tpl.name}" to My Library`);
+            }}
+          />
+        </Suspense>
       )}
 
       {editingSvgFurnId && (() => {
         const editingFurn = activeLevel.furniture.find((f) => f.id === editingSvgFurnId);
         if (!editingFurn) return null;
         return (
-          <SvgRepresentationEditorModal
-            furniture={editingFurn}
-            onClose={() => setEditingSvgFurnId(null)}
-            onSaveRepresentation={(nextRep) => {
-              updateActiveLevel(
-                (lvl) => ({
-                  ...lvl,
-                  furniture: lvl.furniture.map((f) =>
-                    f.id === editingFurn.id ? { ...f, representation: nextRep } : f
-                  ),
-                }),
-                false,
-                true,
-                `Edit 2D SVG (${editingFurn.name})`
-              );
-              notify(`Saved 2D SVG representation for "${editingFurn.name}"`);
-            }}
-          />
+          <Suspense fallback={null}>
+            <SvgRepresentationEditorModal
+              furniture={editingFurn}
+              onClose={() => setEditingSvgFurnId(null)}
+              onSaveRepresentation={(nextRep) => {
+                updateActiveLevel(
+                  (lvl) => ({
+                    ...lvl,
+                    furniture: lvl.furniture.map((f) =>
+                      f.id === editingFurn.id ? { ...f, representation: nextRep } : f
+                    ),
+                  }),
+                  false,
+                  true,
+                  `Edit 2D SVG (${editingFurn.name})`
+                );
+                notify(`Saved 2D SVG representation for "${editingFurn.name}"`);
+              }}
+            />
+          </Suspense>
         );
       })()}
 

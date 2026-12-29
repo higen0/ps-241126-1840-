@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useState } from 'react';
 import { Lightbulb, X } from 'lucide-react';
 import {
   FurnitureInstance,
@@ -15,8 +15,12 @@ import {
   resolveFurnitureMountingFace,
   resolveFurnitureMountingType,
 } from '../utils/mounting';
-import { InteractiveGlbPreview3D } from './InteractiveGlbPreview3D';
-import { UnifiedLightingEditor } from './UnifiedLightingEditor';
+const InteractiveGlbPreview3D = lazy(() =>
+  import('./InteractiveGlbPreview3D').then((m) => ({ default: m.InteractiveGlbPreview3D }))
+);
+const UnifiedLightingEditor = lazy(() =>
+  import('./UnifiedLightingEditor').then((m) => ({ default: m.UnifiedLightingEditor }))
+);
 
 interface LightingEditorModalProps {
   furn: FurnitureInstance;
@@ -181,45 +185,53 @@ export const LightingEditorModal: React.FC<LightingEditorModalProps> = ({
         <div className="grid grid-cols-1 md:grid-cols-[1.15fr_1fr] flex-1 min-h-0 overflow-hidden">
           {/* Interactive 3D Preview with Light Indicators & 3D Gizmo */}
           <div className="p-4 border-b md:border-b-0 md:border-r border-slate-200 dark:border-slate-800 flex flex-col min-h-[300px]">
-            <InteractiveGlbPreview3D
-              furn={furn}
-              mountingType={mountingType}
-              mountingFace={mountingFace}
-              selectedMaterialKey={selectedMaterialKey}
-              backdropMode={backdropMode}
-              onBackdropModeChange={setBackdropMode}
-              showLightGizmo={true}
-              selectedLightId={selectedLightId}
-              onSelectLightId={(id) => {
-                setSelectedLightId(id);
-                if (id) {
-                  setSelectedMaterialKey(null);
-                  setFocusLightsTabSignal((s) => s + 1);
-                }
-              }}
-              onUpdateLight={handleLightUpdateFrom3D}
-              locked={furn.locked}
-              className="flex-1 min-h-[280px]"
-            />
+            <Suspense
+              fallback={
+                <div className="flex-1 min-h-[280px] rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-100 dark:bg-slate-950" />
+              }
+            >
+              <InteractiveGlbPreview3D
+                furn={furn}
+                mountingType={mountingType}
+                mountingFace={mountingFace}
+                selectedMaterialKey={selectedMaterialKey}
+                backdropMode={backdropMode}
+                onBackdropModeChange={setBackdropMode}
+                showLightGizmo={true}
+                selectedLightId={selectedLightId}
+                onSelectLightId={(id) => {
+                  setSelectedLightId(id);
+                  if (id) {
+                    setSelectedMaterialKey(null);
+                    setFocusLightsTabSignal((s) => s + 1);
+                  }
+                }}
+                onUpdateLight={handleLightUpdateFrom3D}
+                locked={furn.locked}
+                className="flex-1 min-h-[280px]"
+              />
+            </Suspense>
           </div>
 
           {/* Unified Materials & Light Sources Panel */}
           <div className="p-4 overflow-y-auto space-y-3">
-            <UnifiedLightingEditor
-              furn={furn}
-              unit={settings.preferredUnit}
-              glbMaterials={glbMaterials}
-              glbInspectLoading={glbLoading}
-              selectedMaterialKey={selectedMaterialKey}
-              onSelectMaterialKey={setSelectedMaterialKey}
-              selectedLightId={selectedLightId}
-              onSelectLightId={setSelectedLightId}
-              focusLightsTabSignal={focusLightsTabSignal}
-              onChange={(patch, label, coalesceKey) =>
-                onUpdateFurn(patch, label, coalesceKey)
-              }
-              locked={furn.locked}
-            />
+            <Suspense fallback={null}>
+              <UnifiedLightingEditor
+                furn={furn}
+                unit={settings.preferredUnit}
+                glbMaterials={glbMaterials}
+                glbInspectLoading={glbLoading}
+                selectedMaterialKey={selectedMaterialKey}
+                onSelectMaterialKey={setSelectedMaterialKey}
+                selectedLightId={selectedLightId}
+                onSelectLightId={setSelectedLightId}
+                focusLightsTabSignal={focusLightsTabSignal}
+                onChange={(patch, label, coalesceKey) =>
+                  onUpdateFurn(patch, label, coalesceKey)
+                }
+                locked={furn.locked}
+              />
+            </Suspense>
           </div>
         </div>
 

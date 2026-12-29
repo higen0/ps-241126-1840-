@@ -7,7 +7,12 @@ import {
   MaterialPresetMeta,
   SWATCH_PALETTE,
 } from '../data/materials';
-import { MaterialPreset } from '../types/plan';
+import {
+  MaterialPreset,
+  SurfaceMaterialSettings,
+  UnitDisplay,
+} from '../types/plan';
+import { MetricInput } from './MetricInput';
 
 interface ColorMaterialPickerProps {
   label: string;
@@ -20,12 +25,16 @@ interface ColorMaterialPickerProps {
   textureScale?: number;
   textureScaleMin?: number;
   textureRotDeg?: number;
+  surfaceSettings?: SurfaceMaterialSettings;
+  unit?: UnitDisplay;
+  prioritizeBacksplash?: boolean;
   recentColors: string[];
   onColorChange: (hex: string) => void;
   onSecondaryColorChange?: (hex: string) => void;
   onMaterialChange?: (mat: MaterialPreset) => void;
   onTextureScaleChange?: (scale: number) => void;
   onTextureRotChange?: (rotDeg: number) => void;
+  onSurfaceSettingsChange?: (next: SurfaceMaterialSettings) => void;
   onActivateEyedropper?: () => void;
   onActivateSecondaryEyedropper?: () => void;
   onApplyToSimilar?: () => void;
@@ -373,7 +382,7 @@ export const MaterialSwatchPreview: React.FC<{
 export const ColorMaterialPicker: React.FC<ColorMaterialPickerProps> = ({
   label,
   color,
-  secondaryColor = '#334155',
+  secondaryColor,
   material,
   isMixedColor = false,
   isMixedSecondaryColor = false,
@@ -381,20 +390,33 @@ export const ColorMaterialPicker: React.FC<ColorMaterialPickerProps> = ({
   textureScale,
   textureScaleMin = 0.4,
   textureRotDeg,
+  surfaceSettings,
+  unit = 'mm',
+  prioritizeBacksplash = false,
   recentColors,
   onColorChange,
   onSecondaryColorChange,
   onMaterialChange,
   onTextureScaleChange,
   onTextureRotChange,
+  onSurfaceSettingsChange,
   onActivateEyedropper,
   onActivateSecondaryEyedropper,
   onApplyToSimilar,
   applySimilarLabel = 'Apply to all similar',
 }) => {
+  const activeMeta = material ? getMaterialPresetMeta(material) : null;
+  const activeCaps = activeMeta?.capabilities;
+  const resolvedSecondaryColor =
+    secondaryColor ||
+    surfaceSettings?.secondaryColor ||
+    activeMeta?.previewSecondary ||
+    activeMeta?.previewAccent ||
+    '#334155';
+
   const [hexDraft, setHexDraft] = useState(isMixedColor ? '' : color);
   const [secondaryHexDraft, setSecondaryHexDraft] = useState(
-    isMixedSecondaryColor ? '' : secondaryColor
+    isMixedSecondaryColor ? '' : resolvedSecondaryColor
   );
   const [matOpen, setMatOpen] = useState(false);
   const dropdownRef = useRef<HTMLDivElement | null>(null);
@@ -404,8 +426,8 @@ export const ColorMaterialPicker: React.FC<ColorMaterialPickerProps> = ({
   }, [color, isMixedColor]);
 
   useEffect(() => {
-    setSecondaryHexDraft(isMixedSecondaryColor ? '' : secondaryColor);
-  }, [secondaryColor, isMixedSecondaryColor]);
+    setSecondaryHexDraft(isMixedSecondaryColor ? '' : resolvedSecondaryColor);
+  }, [resolvedSecondaryColor, isMixedSecondaryColor]);
 
   useEffect(() => {
     if (!matOpen) return;
@@ -440,13 +462,34 @@ export const ColorMaterialPicker: React.FC<ColorMaterialPickerProps> = ({
     }
   };
 
-  const activeMeta = material ? getMaterialPresetMeta(material) : null;
-  const hasCheckerDualColors =
-    material === 'checker' && !isMixedMaterial && Boolean(onSecondaryColorChange);
+  const hasSecondaryColorControl = Boolean(
+    activeCaps?.supportsSecondaryColor && !isMixedMaterial && onSecondaryColorChange
+  );
+  const isDualTileSwapPreset = material === 'checker' || material === 'harlequin';
   const scaleStep = textureScaleMin < 0.2 ? 0.05 : 0.1;
 
+  const patchSurfaceSettings = (partial: Partial<SurfaceMaterialSettings>) => {
+    onSurfaceSettingsChange?.({
+      ...(surfaceSettings ?? {}),
+      ...partial,
+    });
+  };
+
+  const showScaleControl = Boolean(
+    onTextureScaleChange &&
+      typeof textureScale === 'number' &&
+      (!onSurfaceSettingsChange ||
+        activeCaps?.supportsPatternScale ||
+        activeCaps?.supportsDimensions)
+  );
+  const showRotControl = Boolean(
+    onTextureRotChange &&
+      typeof textureRotDeg === 'number' &&
+      (!onSurfaceSettingsChange || activeCaps?.supportsRotation)
+  );
+
   return (
-    <div className="space-y-2.5 border-t border-slate-200 dark:border-slate-800 pt-2.5">
+    <div className="space-y-2.5 border-t border-slate-200 dark:border-slate-800 pt-2.5 first:border-t-0 first:pt-0">
       <div className="flex items-center justify-between gap-2">
         <span className="flex items-center gap-1.5 text-xs font-medium text-slate-700 dark:text-slate-300">
           <span>{label}</span>
@@ -469,7 +512,7 @@ export const ColorMaterialPicker: React.FC<ColorMaterialPickerProps> = ({
       </div>
 
       {/* Color input + Hex + Eyedropper */}
-      {hasCheckerDualColors && (
+      {isDualTileSwapPreset && hasSecondaryColorControl && (
         <div className="text-[11px] text-slate-500 dark:text-slate-400">
           Tile 1 color (Light / Primary)
         </div>
@@ -573,9 +616,11 @@ export const ColorMaterialPicker: React.FC<ColorMaterialPickerProps> = ({
                 <>
                   <MaterialSwatchPreview
                     preset={activeMeta.id}
-                    customBase={hasCheckerDualColors && !isMixedColor ? color : undefined}
+                    customBase={hasSecondaryColorControl && !isMixedColor ? color : undefined}
                     customAccent={
-                      hasCheckerDualColors && !isMixedSecondaryColor ? secondaryColor : undefined
+                      hasSecondaryColorControl && !isMixedSecondaryColor
+                        ? resolvedSecondaryColor
+                        : undefined
                     }
                   />
                   <div className="min-w-0">
@@ -606,15 +651,39 @@ export const ColorMaterialPicker: React.FC<ColorMaterialPickerProps> = ({
               aria-label={`${label} material options`}
               className="mt-1 w-full max-h-80 overflow-y-auto rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-xl p-1.5 space-y-2 z-40"
             >
-              {MATERIAL_CATEGORIES.map((category) => {
-                const items = MATERIAL_PRESETS.filter((m) => m.category === category);
-                return (
-                  <div key={category} className="space-y-1">
+              {(() => {
+                const groups: Array<{ title: string; items: MaterialPresetMeta[] }> = [];
+                if (prioritizeBacksplash) {
+                  const recommended = MATERIAL_PRESETS.filter(
+                    (m) => m.capabilities?.recommendedForBacksplash
+                  );
+                  if (recommended.length > 0) {
+                    groups.push({ title: 'Recommended for Backsplash', items: recommended });
+                  }
+                  for (const category of MATERIAL_CATEGORIES) {
+                    const rest = MATERIAL_PRESETS.filter(
+                      (m) =>
+                        m.category === category && !m.capabilities?.recommendedForBacksplash
+                    );
+                    if (rest.length > 0) {
+                      groups.push({ title: category, items: rest });
+                    }
+                  }
+                } else {
+                  for (const category of MATERIAL_CATEGORIES) {
+                    const items = MATERIAL_PRESETS.filter((m) => m.category === category);
+                    if (items.length > 0) {
+                      groups.push({ title: category, items });
+                    }
+                  }
+                }
+                return groups.map((group) => (
+                  <div key={group.title} className="space-y-1">
                     <div className="px-2 pt-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400 dark:text-slate-500">
-                      {category}
+                      {group.title}
                     </div>
                     <div className="space-y-0.5">
-                      {items.map((m) => {
+                      {group.items.map((m) => {
                         const isSelected = !isMixedMaterial && material === m.id;
                         return (
                           <button
@@ -647,35 +716,35 @@ export const ColorMaterialPicker: React.FC<ColorMaterialPickerProps> = ({
                       })}
                     </div>
                   </div>
-                );
-              })}
+                ));
+              })()}
             </div>
           )}
         </div>
       )}
 
-      {/* Checkerboard Tile 2 Color Selector */}
-      {hasCheckerDualColors && onSecondaryColorChange && (
+      {/* Secondary / Grout / Accent Color Selector */}
+      {hasSecondaryColorControl && onSecondaryColorChange && (
         <div className="space-y-2 pt-1 border-t border-slate-200/70 dark:border-slate-800/70">
           <div className="flex items-center justify-between gap-2">
             <span className="flex items-center gap-1.5 text-[11px] text-slate-500 dark:text-slate-400">
-              <span>Tile 2 color (Dark / Alternate)</span>
+              <span>{activeCaps?.secondaryColorLabel ?? 'Secondary / Grout color'}</span>
               {isMixedSecondaryColor && (
                 <span className="text-[10px] font-medium text-amber-600 dark:text-amber-400">
                   Mixed
                 </span>
               )}
             </span>
-            {!isMixedColor && !isMixedSecondaryColor && (
+            {isDualTileSwapPreset && !isMixedColor && !isMixedSecondaryColor && (
               <button
                 type="button"
                 onClick={() => {
                   const prev1 = color.toUpperCase();
-                  const prev2 = secondaryColor.toUpperCase();
+                  const prev2 = resolvedSecondaryColor.toUpperCase();
                   onColorChange(prev2);
                   onSecondaryColorChange(prev1);
                 }}
-                title="Swap checkerboard tile colors"
+                title="Swap primary and secondary tile colors"
                 className="inline-flex items-center gap-1 text-[10px] font-medium text-slate-600 hover:text-blue-600 dark:text-slate-400 dark:hover:text-blue-400 transition-colors cursor-pointer"
               >
                 <ArrowLeftRight className="w-3 h-3" />
@@ -689,12 +758,12 @@ export const ColorMaterialPicker: React.FC<ColorMaterialPickerProps> = ({
               <input
                 type="color"
                 value={
-                  !isMixedSecondaryColor && /^#[0-9A-Fa-f]{6}$/.test(secondaryColor)
-                    ? secondaryColor
+                  !isMixedSecondaryColor && /^#[0-9A-Fa-f]{6}$/.test(resolvedSecondaryColor)
+                    ? resolvedSecondaryColor
                     : '#334155'
                 }
                 onChange={(e) => onSecondaryColorChange(e.target.value.toUpperCase())}
-                aria-label={`${label} tile 2 color swatch`}
+                aria-label={`${label} secondary color swatch`}
                 className="absolute inset-0 w-12 h-12 -top-2 -left-2 cursor-pointer opacity-100"
               />
             </label>
@@ -705,7 +774,7 @@ export const ColorMaterialPicker: React.FC<ColorMaterialPickerProps> = ({
                 setSecondaryHexDraft(e.target.value);
                 commitSecondaryHex(e.target.value);
               }}
-              aria-label={`${label} tile 2 hex value`}
+              aria-label={`${label} secondary hex value`}
               className="flex-1 min-w-0 px-2.5 py-1.5 text-xs font-mono-nums bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-md text-slate-900 dark:text-slate-100 placeholder:text-amber-600/80 dark:placeholder:text-amber-400/80 focus:outline-none focus:ring-2 focus:ring-blue-500"
               placeholder={isMixedSecondaryColor ? 'Mixed colors' : '#334155'}
             />
@@ -713,8 +782,8 @@ export const ColorMaterialPicker: React.FC<ColorMaterialPickerProps> = ({
               <button
                 type="button"
                 onClick={onActivateSecondaryEyedropper}
-                title="Pick tile 2 color from plan"
-                aria-label={`Eyedropper for ${label} tile 2`}
+                title="Pick secondary color from plan"
+                aria-label={`Eyedropper for ${label} secondary`}
                 className="p-1.5 rounded-md border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
               >
                 <Pipette className="w-4 h-4" />
@@ -728,9 +797,9 @@ export const ColorMaterialPicker: React.FC<ColorMaterialPickerProps> = ({
                 key={`sec_${hex}`}
                 type="button"
                 onClick={() => onSecondaryColorChange(hex)}
-                aria-label={`Select tile 2 color ${hex}`}
+                aria-label={`Select secondary color ${hex}`}
                 className={`w-full aspect-square rounded border transition-transform hover:scale-110 cursor-pointer ${
-                  !isMixedSecondaryColor && secondaryColor.toUpperCase() === hex.toUpperCase()
+                  !isMixedSecondaryColor && resolvedSecondaryColor.toUpperCase() === hex.toUpperCase()
                     ? 'ring-2 ring-blue-500 border-white dark:border-slate-900'
                     : 'border-slate-200 dark:border-slate-700'
                 }`}
@@ -741,48 +810,200 @@ export const ColorMaterialPicker: React.FC<ColorMaterialPickerProps> = ({
         </div>
       )}
 
-      {/* Texture Scale & Rotation */}
-      {onTextureScaleChange && typeof textureScale === 'number' && (
-        <div className="grid grid-cols-2 gap-2">
-          <div>
-            <label className="flex justify-between text-[11px] text-slate-500 dark:text-slate-400 mb-0.5">
-              <span>Pattern scale</span>
-              <span className="font-mono-nums">
-                {Math.abs(textureScale * 10 - Math.round(textureScale * 10)) > 0.01
-                  ? textureScale.toFixed(2)
-                  : textureScale.toFixed(1)}
-                x
-              </span>
-            </label>
-            <input
-              type="range"
-              min={textureScaleMin}
-              max={4}
-              step={scaleStep}
-              value={textureScale}
-              onChange={(e) => onTextureScaleChange(Number(e.target.value))}
-              className="w-full accent-blue-600"
+      {/* Tile / Module Dimensions */}
+      {onSurfaceSettingsChange &&
+        !isMixedMaterial &&
+        activeCaps?.supportsDimensions &&
+        activeCaps.defaultWidthMm &&
+        activeCaps.defaultLengthMm && (
+          <div className="grid grid-cols-2 gap-2 pt-1 border-t border-slate-200/70 dark:border-slate-800/70">
+            <MetricInput
+              label={activeCaps.dimWidthLabel ?? 'Tile width'}
+              valueMm={surfaceSettings?.tileWidthMm ?? activeCaps.defaultWidthMm}
+              unit={unit}
+              minMm={15}
+              maxMm={4000}
+              onChangeMm={(mm) => patchSurfaceSettings({ tileWidthMm: mm })}
+            />
+            <MetricInput
+              label={activeCaps.dimLengthLabel ?? 'Tile length'}
+              valueMm={surfaceSettings?.tileLengthMm ?? activeCaps.defaultLengthMm}
+              unit={unit}
+              minMm={15}
+              maxMm={4000}
+              onChangeMm={(mm) => patchSurfaceSettings({ tileLengthMm: mm })}
             />
           </div>
-          {onTextureRotChange && typeof textureRotDeg === 'number' && (
-            <div>
-              <label className="flex justify-between text-[11px] text-slate-500 dark:text-slate-400 mb-0.5">
-                <span>Rotation</span>
-                <span className="font-mono-nums">{Math.round(textureRotDeg)}°</span>
-              </label>
-              <input
-                type="range"
-                min={0}
-                max={180}
-                step={15}
-                value={textureRotDeg}
-                onChange={(e) => onTextureRotChange(Number(e.target.value))}
-                className="w-full accent-blue-600"
-              />
-            </div>
-          )}
+        )}
+
+      {/* Texture Scale & Rotation */}
+      {(showScaleControl || showRotControl) && (
+        <div className="space-y-2">
+          <div className={`grid gap-2 ${showScaleControl && showRotControl ? 'grid-cols-2' : 'grid-cols-1'}`}>
+            {showScaleControl && onTextureScaleChange && typeof textureScale === 'number' && (
+              <div>
+                <label className="flex justify-between text-[11px] text-slate-500 dark:text-slate-400 mb-0.5">
+                  <span>Pattern scale</span>
+                  <span className="font-mono-nums">
+                    {Math.abs(textureScale * 10 - Math.round(textureScale * 10)) > 0.01
+                      ? textureScale.toFixed(2)
+                      : textureScale.toFixed(1)}
+                    x
+                  </span>
+                </label>
+                <input
+                  type="range"
+                  min={textureScaleMin}
+                  max={4}
+                  step={scaleStep}
+                  value={textureScale}
+                  onChange={(e) => onTextureScaleChange(Number(e.target.value))}
+                  className="w-full accent-blue-600"
+                />
+              </div>
+            )}
+            {showRotControl && onTextureRotChange && typeof textureRotDeg === 'number' && (
+              <div>
+                <label className="flex justify-between text-[11px] text-slate-500 dark:text-slate-400 mb-0.5">
+                  <span>Rotation</span>
+                  <span className="font-mono-nums">{Math.round(textureRotDeg)}°</span>
+                </label>
+                <input
+                  type="range"
+                  min={0}
+                  max={180}
+                  step={15}
+                  value={textureRotDeg}
+                  onChange={(e) => onTextureRotChange(Number(e.target.value))}
+                  className="w-full accent-blue-600"
+                />
+                <div className="flex items-center gap-1 mt-1">
+                  {[0, 45, 90].map((deg) => (
+                    <button
+                      key={deg}
+                      type="button"
+                      onClick={() => onTextureRotChange(deg)}
+                      className={`flex-1 py-0.5 rounded border text-[10px] font-mono-nums transition-colors cursor-pointer ${
+                        Math.round(textureRotDeg) === deg
+                          ? 'bg-blue-50 dark:bg-blue-950/60 border-blue-500 text-blue-700 dark:text-blue-300 font-semibold'
+                          : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                      }`}
+                    >
+                      {deg}°
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
         </div>
       )}
+
+      {/* Grout Width & Stagger */}
+      {onSurfaceSettingsChange &&
+        !isMixedMaterial &&
+        (activeCaps?.supportsGrout || activeCaps?.supportsStagger) && (
+          <div
+            className={`grid gap-2 ${
+              activeCaps.supportsGrout && activeCaps.supportsStagger ? 'grid-cols-2' : 'grid-cols-1'
+            }`}
+          >
+            {activeCaps.supportsGrout && (
+              <div>
+                <label className="flex justify-between text-[11px] text-slate-500 dark:text-slate-400 mb-0.5">
+                  <span>Grout width</span>
+                  <span className="font-mono-nums">
+                    {(surfaceSettings?.groutWidthMm ?? activeCaps.defaultGroutMm ?? 3).toFixed(1)} mm
+                  </span>
+                </label>
+                <input
+                  type="range"
+                  min={0}
+                  max={20}
+                  step={0.5}
+                  value={surfaceSettings?.groutWidthMm ?? activeCaps.defaultGroutMm ?? 3}
+                  onChange={(e) => patchSurfaceSettings({ groutWidthMm: Number(e.target.value) })}
+                  className="w-full accent-blue-600"
+                />
+              </div>
+            )}
+            {activeCaps.supportsStagger && (
+              <div>
+                <label className="flex justify-between text-[11px] text-slate-500 dark:text-slate-400 mb-0.5">
+                  <span>Stagger</span>
+                  <span className="font-mono-nums">
+                    {Math.round(surfaceSettings?.staggerPct ?? activeCaps.defaultStaggerPct ?? 50)}%
+                  </span>
+                </label>
+                <input
+                  type="range"
+                  min={0}
+                  max={50}
+                  step={5}
+                  value={surfaceSettings?.staggerPct ?? activeCaps.defaultStaggerPct ?? 50}
+                  onChange={(e) => patchSurfaceSettings({ staggerPct: Number(e.target.value) })}
+                  className="w-full accent-blue-600"
+                />
+              </div>
+            )}
+          </div>
+        )}
+
+      {/* Roughness & Reflectivity */}
+      {onSurfaceSettingsChange &&
+        !isMixedMaterial &&
+        activeMeta &&
+        (activeCaps?.supportsRoughness || activeCaps?.supportsReflectivity) && (
+          <div
+            className={`grid gap-2 ${
+              activeCaps?.supportsRoughness && activeCaps?.supportsReflectivity
+                ? 'grid-cols-2'
+                : 'grid-cols-1'
+            }`}
+          >
+            {activeCaps?.supportsRoughness && (
+              <div>
+                <label className="flex justify-between text-[11px] text-slate-500 dark:text-slate-400 mb-0.5">
+                  <span>Roughness</span>
+                  <span className="font-mono-nums">
+                    {Math.round((surfaceSettings?.roughness ?? activeMeta.roughness) * 100)}%
+                  </span>
+                </label>
+                <input
+                  type="range"
+                  min={0.04}
+                  max={1}
+                  step={0.02}
+                  value={surfaceSettings?.roughness ?? activeMeta.roughness}
+                  onChange={(e) => patchSurfaceSettings({ roughness: Number(e.target.value) })}
+                  className="w-full accent-blue-600"
+                />
+              </div>
+            )}
+            {activeCaps?.supportsReflectivity && (
+              <div>
+                <label className="flex justify-between text-[11px] text-slate-500 dark:text-slate-400 mb-0.5">
+                  <span>Reflectivity</span>
+                  <span className="font-mono-nums">
+                    {Math.round(
+                      (surfaceSettings?.reflectivity ?? activeCaps.defaultReflectivity ?? 0.35) * 100
+                    )}
+                    %
+                  </span>
+                </label>
+                <input
+                  type="range"
+                  min={0}
+                  max={1}
+                  step={0.02}
+                  value={surfaceSettings?.reflectivity ?? activeCaps.defaultReflectivity ?? 0.35}
+                  onChange={(e) => patchSurfaceSettings({ reflectivity: Number(e.target.value) })}
+                  className="w-full accent-blue-600"
+                />
+              </div>
+            )}
+          </div>
+        )}
     </div>
   );
 };

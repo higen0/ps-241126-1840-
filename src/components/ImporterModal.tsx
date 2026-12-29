@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { Suspense, lazy, useMemo, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { Box, FileCode2, Image as ImageIcon, Lightbulb, RotateCcw, Upload, X } from 'lucide-react';
@@ -17,8 +17,12 @@ import {
 } from '../types/plan';
 import { putGlbAsset } from '../utils/assetStore';
 import { inspectGlbMaterials } from '../utils/lighting';
-import { InteractiveGlbPreview3D } from './InteractiveGlbPreview3D';
-import { UnifiedLightingEditor } from './UnifiedLightingEditor';
+const InteractiveGlbPreview3D = lazy(() =>
+  import('./InteractiveGlbPreview3D').then((m) => ({ default: m.InteractiveGlbPreview3D }))
+);
+const UnifiedLightingEditor = lazy(() =>
+  import('./UnifiedLightingEditor').then((m) => ({ default: m.UnifiedLightingEditor }))
+);
 import {
   ALL_MOUNTING_FACES,
   ALL_MOUNTING_TYPES,
@@ -635,30 +639,36 @@ export const ImporterModal: React.FC<ImporterModalProps> = ({ onClose, onImportT
                 <div className="grid grid-cols-1 md:grid-cols-[1.15fr_1fr] gap-4 items-start">
                   {/* Left Column: Interactive 3D Preview (replaces dropbox) + Dimensions & Replace */}
                   <div className="space-y-2">
-                    <InteractiveGlbPreview3D
-                      furn={glbPreviewDraft}
-                      glbScene={glbSceneRef.current}
-                      mountingType={glbMountingType}
-                      mountingFace={glbMountingFace}
-                      selectedMaterialKey={glbIsLight ? glbSelectedMatKey : null}
-                      backdropMode={glbBackdropMode}
-                      onBackdropModeChange={setGlbBackdropMode}
-                      showLightGizmo={glbIsLight}
-                      selectedLightId={glbSelectedLightId}
-                      onSelectLightId={(id) => {
-                        setGlbSelectedLightId(id);
-                        if (id) {
-                          setGlbSelectedMatKey(null);
-                          setGlbFocusLightsSignal((s) => s + 1);
-                        }
-                      }}
-                      onUpdateLight={(lightId, patch) =>
-                        setGlbDefaultLights((prev) =>
-                          prev.map((l) => (l.id === lightId ? { ...l, ...patch } : l))
-                        )
+                    <Suspense
+                      fallback={
+                        <div className="h-[340px] rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-100 dark:bg-slate-950" />
                       }
-                      className="h-[340px]"
-                    />
+                    >
+                      <InteractiveGlbPreview3D
+                        furn={glbPreviewDraft}
+                        glbScene={glbSceneRef.current}
+                        mountingType={glbMountingType}
+                        mountingFace={glbMountingFace}
+                        selectedMaterialKey={glbIsLight ? glbSelectedMatKey : null}
+                        backdropMode={glbBackdropMode}
+                        onBackdropModeChange={setGlbBackdropMode}
+                        showLightGizmo={glbIsLight}
+                        selectedLightId={glbSelectedLightId}
+                        onSelectLightId={(id) => {
+                          setGlbSelectedLightId(id);
+                          if (id) {
+                            setGlbSelectedMatKey(null);
+                            setGlbFocusLightsSignal((s) => s + 1);
+                          }
+                        }}
+                        onUpdateLight={(lightId, patch) =>
+                          setGlbDefaultLights((prev) =>
+                            prev.map((l) => (l.id === lightId ? { ...l, ...patch } : l))
+                          )
+                        }
+                        className="h-[340px]"
+                      />
+                    </Suspense>
 
                     <div className="px-2.5 py-2 rounded-md bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2">
                       <span className="font-mono tabular-nums text-slate-700 dark:text-slate-200">
@@ -849,24 +859,26 @@ export const ImporterModal: React.FC<ImporterModalProps> = ({ onClose, onImportT
                     {/* Unified Materials & Lighting Editor (Revealed ONLY when "Is a light" is ON) */}
                     {glbIsLight && (
                       <div className="p-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-950/50">
-                        <UnifiedLightingEditor
-                          furn={glbPreviewDraft}
-                          unit="cm"
-                          glbMaterials={glbMaterials}
-                          selectedMaterialKey={glbSelectedMatKey}
-                          onSelectMaterialKey={setGlbSelectedMatKey}
-                          selectedLightId={glbSelectedLightId}
-                          onSelectLightId={setGlbSelectedLightId}
-                          focusLightsTabSignal={glbFocusLightsSignal}
-                          onChange={(patch) => {
-                            if (patch.glbEmissiveOverrides !== undefined) {
-                              setGlbEmissiveOverrides(patch.glbEmissiveOverrides);
-                            }
-                            if (patch.lights !== undefined) {
-                              setGlbDefaultLights(patch.lights);
-                            }
-                          }}
-                        />
+                        <Suspense fallback={null}>
+                          <UnifiedLightingEditor
+                            furn={glbPreviewDraft}
+                            unit="cm"
+                            glbMaterials={glbMaterials}
+                            selectedMaterialKey={glbSelectedMatKey}
+                            onSelectMaterialKey={setGlbSelectedMatKey}
+                            selectedLightId={glbSelectedLightId}
+                            onSelectLightId={setGlbSelectedLightId}
+                            focusLightsTabSignal={glbFocusLightsSignal}
+                            onChange={(patch) => {
+                              if (patch.glbEmissiveOverrides !== undefined) {
+                                setGlbEmissiveOverrides(patch.glbEmissiveOverrides);
+                              }
+                              if (patch.lights !== undefined) {
+                                setGlbDefaultLights(patch.lights);
+                              }
+                            }}
+                          />
+                        </Suspense>
                       </div>
                     )}
                   </div>

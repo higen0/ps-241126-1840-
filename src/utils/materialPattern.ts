@@ -10,8 +10,11 @@ import type {
   BacksplashCorner,
   MaterialPreset,
   SurfaceMaterialSettings,
+  Wall,
   WallBacksplash,
 } from '../types/plan';
+import { getWallArcLength } from './geometry';
+import { uid } from './units';
 
 export interface PatternResolveOptions {
   color?: string;
@@ -166,6 +169,12 @@ export function resolvePatternMetrics(
   };
 }
 
+export interface PlanarUVOriginOptions {
+  originViewXM?: number;
+  originYM?: number;
+  wallLenForMirrorM?: number;
+}
+
 /**
  * Applies metric planar UV rotation + anisotropic division directly onto geometry UVs
  * (which must initially be in meters, e.g. Three.js ShapeGeometry / ExtrudeGeometry caps).
@@ -178,7 +187,8 @@ export function applyPlanarUVTransform(
   repeatHeightM: number,
   rotDeg = 0,
   vertStart = 0,
-  vertCount?: number
+  vertCount?: number,
+  originOpts?: PlanarUVOriginOptions
 ): void {
   const uvAttr = geo.getAttribute('uv') as THREE.BufferAttribute | undefined;
   if (!uvAttr) return;
@@ -187,14 +197,20 @@ export function applyPlanarUVTransform(
   const theta = (rotDeg * Math.PI) / 180;
   const cos = Math.cos(theta);
   const sin = Math.sin(theta);
+  const originXM = originOpts?.originViewXM ?? 0;
+  const originYM = originOpts?.originYM ?? 0;
+  const mirrorLenM = originOpts?.wallLenForMirrorM;
 
   const start = Math.max(0, vertStart);
   const end =
     vertCount !== undefined ? Math.min(uvAttr.count, start + vertCount) : uvAttr.count;
 
   for (let i = start; i < end; i++) {
-    const uM = uvAttr.getX(i);
-    const vM = uvAttr.getY(i);
+    const rawU = uvAttr.getX(i);
+    const rawV = uvAttr.getY(i);
+    const viewUM = mirrorLenM !== undefined ? mirrorLenM - rawU : rawU;
+    const uM = viewUM - originXM;
+    const vM = rawV - originYM;
     const ru = uM * cos - vM * sin;
     const rv = uM * sin + vM * cos;
     uvAttr.setXY(i, ru / safeW, rv / safeH);
@@ -206,6 +222,55 @@ export function applyPlanarUVTransform(
 // WALL BACKSPLASH GEOMETRY & EDITING HELPERS
 // ============================================================================
 
+export function resolveBacksplashPatternOriginMm(
+  bs: Pick<WallBacksplash, 'corners' | 'face' | 'patternOrigin' | 'patternOffsetMm'>,
+  wallLenMm: number,
+  wallHeightMm: number
+): {
+  viewOriginXMm: number;
+  originZMm: number;
+  offsetXMm: number;
+  offsetYMm: number;
+} {
+  const safeLen = Math.max(10, wallLenMm);
+  const maxH = Math.max(100, wallHeightMm);
+  const pts = bs.corners.map((c) => {
+    const sMm = clampNum(c.u, 0, 1) * safeLen;
+    return {
+      viewX: bs.face === 'left' ? sMm : safeLen - sMm,
+      zMm: clampNum(c.zMm, 0, maxH),
+    };
+  });
+  const minViewX = Math.min(...pts.map((p) => p.viewX));
+  const maxViewX = Math.max(...pts.map((p) => p.viewX));
+  const minZ = Math.min(...pts.map((p) => p.zMm));
+  const maxZ = Math.max(...pts.map((p) => p.zMm));
+
+  const mode = bs.patternOrigin ?? 'bottom';
+  let baseX = minViewX;
+  let baseZ = minZ;
+  if (mode === 'top') {
+    baseX = minViewX;
+    baseZ = maxZ;
+  } else if (mode === 'corner_a') {
+    baseX = pts[0]?.viewX ?? minViewX;
+    baseZ = pts[0]?.zMm ?? minZ;
+  } else if (mode === 'center') {
+    baseX = (minViewX + maxViewX) / 2;
+    baseZ = (minZ + maxZ) / 2;
+  }
+
+  const offsetXMm = Number.isFinite(bs.patternOffsetMm?.x) ? (bs.patternOffsetMm!.x as number) : 0;
+  const offsetYMm = Number.isFinite(bs.patternOffsetMm?.y) ? (bs.patternOffsetMm!.y as number) : 0;
+
+  return {
+    viewOriginXMm: baseX + offsetXMm,
+    originZMm: baseZ + offsetYMm,
+    offsetXMm,
+    offsetYMm,
+  };
+}
+
 export function clampBacksplashCorner(
   corner: BacksplashCorner,
   wallHeightMm: number
@@ -214,6 +279,48 @@ export function clampBacksplashCorner(
     u: clampNum(Number.isFinite(corner.u) ? corner.u : 0.5, 0, 1),
     zMm: Math.round(clampNum(Number.isFinite(corner.zMm) ? corner.zMm : 0, 0, Math.max(100, wallHeightMm))),
   };
+}
+
+export function validateBacksplashCornerEdit(
+  corners: [BacksplashCorner, BacksplashCorner, BacksplashCorner, BacksplashCorner],
+  cornerIdx: 0 | 1 | 2 | 3,
+  nextCorner: BacksplashCorner,
+  wallLenMm: number,
+  wallHeightMm: number
+):
+  | { ok: true; corners: [BacksplashCorner, BacksplashCorner, BacksplashCorner, BacksplashCorner] }
+  | { ok: false; error: string } {
+  const safeLen = Math.max(10, wallLenMm);
+  const maxH = Math.max(100, wallHeightMm);
+  const clampedNext = clampBacksplashCorner(nextCorner, maxH);
+  const candidate = corners.map((c, idx) =>
+    clampBacksplashCorner(idx === cornerIdx ? clampedNext : c, maxH)
+  ) as [BacksplashCorner, BacksplashCorner, BacksplashCorner, BacksplashCorner];
+
+  for (let i = 0; i < 4; i++) {
+    for (let j = i + 1; j < 4; j++) {
+      const dx = (candidate[i].u - candidate[j].u) * safeLen;
+      const dz = candidate[i].zMm - candidate[j].zMm;
+      if (Math.hypot(dx, dz) < 8) {
+        return { ok: false, error: 'Backsplash corners must stay distinct (at least 8 mm apart).' };
+      }
+    }
+  }
+
+  const normalized = ensureNonCrossingQuadCorners(candidate, safeLen).map((c) =>
+    clampBacksplashCorner(c, maxH)
+  ) as [BacksplashCorner, BacksplashCorner, BacksplashCorner, BacksplashCorner];
+  const metrics = computeBacksplashMetrics(normalized, safeLen);
+  let twiceArea = 0;
+  for (let i = 0; i < normalized.length; i++) {
+    const a = normalized[i];
+    const b = normalized[(i + 1) % normalized.length];
+    twiceArea += a.u * safeLen * b.zMm - b.u * safeLen * a.zMm;
+  }
+  if (metrics.widthMm < 50 || metrics.heightMm < 50 || Math.abs(twiceArea) < 500) {
+    return { ok: false, error: 'Backsplash must span at least 50 mm in both width and height.' };
+  }
+  return { ok: true, corners: normalized };
 }
 
 export function ensureNonCrossingQuadCorners(
@@ -343,44 +450,454 @@ export function translateBacksplashCorners(
   ];
 }
 
+function computeTwiceSignedAreaMm2(
+  corners: readonly BacksplashCorner[],
+  wallLenMm: number
+): number {
+  let twiceArea = 0;
+  for (let i = 0; i < corners.length; i++) {
+    const a = corners[i];
+    const b = corners[(i + 1) % corners.length];
+    twiceArea += a.u * wallLenMm * b.zMm - b.u * wallLenMm * a.zMm;
+  }
+  return twiceArea;
+}
+
+function isBacksplashValidSize(
+  corners: readonly BacksplashCorner[],
+  wallLenMm: number
+): boolean {
+  const metrics = computeBacksplashMetrics(corners, wallLenMm);
+  const twiceArea = Math.abs(computeTwiceSignedAreaMm2(corners, wallLenMm));
+  return metrics.widthMm >= 50 && metrics.heightMm >= 50 && twiceArea >= 500;
+}
+
+/**
+ * Moves all backsplashes hosted on `wallId` to the opposite physical face
+ * ('left' <-> 'right') and mirrors horizontal wall-local `u` coordinates (1 - u).
+ */
+export function flipWallBacksplashes(
+  backsplashes: readonly WallBacksplash[],
+  wallId: string,
+  wallLenMm = 3000
+): WallBacksplash[] {
+  const safeLen = Math.max(10, wallLenMm);
+  return backsplashes.map((bs) => {
+    if (bs.wallId !== wallId) return bs;
+    const mirrored = bs.corners.map((c) => ({
+      u: clampNum(1 - c.u, 0, 1),
+      zMm: c.zMm,
+    })) as [BacksplashCorner, BacksplashCorner, BacksplashCorner, BacksplashCorner];
+    return {
+      ...bs,
+      face: bs.face === 'left' ? 'right' : 'left',
+      corners: ensureNonCrossingQuadCorners(mirrored, safeLen),
+    };
+  });
+}
+
+/**
+ * Clips and remaps wall-attached backsplashes when walls are stretched, shortened,
+ * resized vertically, or deleted. Keeps metric wall-local positions anchored from
+ * the stationary endpoint, clamps to updated wall bounds, and drops any backsplash
+ * with less than 50 mm remaining in width or height.
+ */
+export function remapBacksplashesOnWallResize(
+  backsplashes: readonly WallBacksplash[],
+  oldWalls: readonly Wall[],
+  newWalls: readonly Wall[]
+): WallBacksplash[] {
+  if (backsplashes.length === 0) return [];
+  const oldMap = new Map(oldWalls.map((w) => [w.id, w]));
+  const newMap = new Map(newWalls.map((w) => [w.id, w]));
+  const out: WallBacksplash[] = [];
+
+  for (const bs of backsplashes) {
+    const newW = newMap.get(bs.wallId);
+    if (!newW) continue;
+    const oldW = oldMap.get(bs.wallId);
+    const newLen = Math.max(10, getWallArcLength(newW));
+    const newH = Math.max(100, newW.heightMm);
+
+    if (!oldW) {
+      const clamped = ensureNonCrossingQuadCorners(
+        bs.corners.map((c) => clampBacksplashCorner(c, newH)) as WallBacksplash['corners'],
+        newLen
+      ).map((c) => clampBacksplashCorner(c, newH)) as WallBacksplash['corners'];
+      if (isBacksplashValidSize(clamped, newLen)) {
+        out.push({ ...bs, corners: clamped });
+      }
+      continue;
+    }
+
+    const oldLen = Math.max(10, getWallArcLength(oldW));
+    const oldH = Math.max(100, oldW.heightMm);
+    const movedStart = Math.hypot(newW.start.x - oldW.start.x, newW.start.y - oldW.start.y) > 0.5;
+    const movedEnd = Math.hypot(newW.end.x - oldW.end.x, newW.end.y - oldW.end.y) > 0.5;
+    const lenChanged = Math.abs(newLen - oldLen) >= 0.5;
+    const heightChanged = Math.abs(newH - oldH) >= 0.5;
+
+    if (!lenChanged && !heightChanged) {
+      out.push(bs);
+      continue;
+    }
+
+    const mapOldSToNewS = (oldS: number): number => {
+      if (!lenChanged) return (oldS / oldLen) * newLen;
+      if (!movedStart && movedEnd) return oldS;
+      if (movedStart && !movedEnd) return newLen - (oldLen - oldS);
+      if (movedStart && movedEnd) return newLen / 2 + (oldS - oldLen / 2);
+      return (oldS / oldLen) * newLen;
+    };
+
+    const mappedPoly: RunPt[] = bs.corners.map((c) => ({
+      s: mapOldSToNewS(clampNum(c.u, 0, 1) * oldLen),
+      z: clampNum(c.zMm, 0, newH),
+    }));
+
+    const clipMin = clipPolyAgainstHalfPlaneS(mappedPoly, 0, true);
+    const clipMax = clipPolyAgainstHalfPlaneS(clipMin, newLen, false);
+    const quad = reducePolygonToQuad(clipMax);
+    if (!quad) continue;
+
+    const rawCorners = quad.map((pt) =>
+      clampBacksplashCorner(
+        { u: clampNum(pt.s / newLen, 0, 1), zMm: pt.z },
+        newH
+      )
+    ) as WallBacksplash['corners'];
+    const normalized = ensureNonCrossingQuadCorners(rawCorners, newLen).map((c) =>
+      clampBacksplashCorner(c, newH)
+    ) as WallBacksplash['corners'];
+
+    if (!isBacksplashValidSize(normalized, newLen)) continue;
+    out.push({ ...bs, corners: normalized });
+  }
+
+  return out;
+}
+
 /**
  * Remaps wall-attached backsplashes when a wall is split at parametric `tSplit` into w1 and w2.
  * Backsplashes wholly on w1 or w2 stay attached with re-normalized [0..1] `u`; any backsplash
- * straddling the split point is split/assigned cleanly onto both or the dominant segment.
+ * straddling the split point is split cleanly across both segments (discarding pieces < 50 mm).
  */
 export function remapBacksplashesOnWallSplit(
   backsplashes: WallBacksplash[],
   oldWallId: string,
   w1Id: string,
   w2Id: string,
-  tSplit: number
+  tSplit: number,
+  oldWallLenMm = 3000,
+  oldWallHeightMm = 2800
 ): WallBacksplash[] {
+  const safeOldLen = Math.max(20, oldWallLenMm);
+  const safeMaxH = Math.max(100, oldWallHeightMm);
+  const clampedT = clampNum(tSplit, 0.01, 0.99);
+  const splitS = clampedT * safeOldLen;
+  const len1 = Math.max(10, splitS);
+  const len2 = Math.max(10, safeOldLen - splitS);
+
   const out: WallBacksplash[] = [];
   for (const bs of backsplashes) {
     if (bs.wallId !== oldWallId) {
       out.push(bs);
       continue;
     }
-    const avgU = bs.corners.reduce((s, c) => s + c.u, 0) / bs.corners.length;
-    if (avgU <= tSplit) {
+
+    const basePoly: RunPt[] = bs.corners.map((c) => ({
+      s: clampNum(c.u, 0, 1) * safeOldLen,
+      z: clampNum(c.zMm, 0, safeMaxH),
+    }));
+
+    const buildPiece = (clipped: RunPt[], segStartS: number, segLen: number) => {
+      const quad = reducePolygonToQuad(clipped);
+      if (!quad) return null;
+      const rawCorners = quad.map((pt) =>
+        clampBacksplashCorner(
+          { u: clampNum((pt.s - segStartS) / segLen, 0, 1), zMm: pt.z },
+          safeMaxH
+        )
+      ) as WallBacksplash['corners'];
+      const normalized = ensureNonCrossingQuadCorners(rawCorners, segLen).map((c) =>
+        clampBacksplashCorner(c, safeMaxH)
+      ) as WallBacksplash['corners'];
+      return isBacksplashValidSize(normalized, segLen) ? normalized : null;
+    };
+
+    const leftClipped = clipPolyAgainstHalfPlaneS(basePoly, splitS, false);
+    const leftCorners = buildPiece(leftClipped, 0, len1);
+
+    const rightClipped = clipPolyAgainstHalfPlaneS(basePoly, splitS, true);
+    const rightCorners = buildPiece(rightClipped, splitS, len2);
+
+    if (leftCorners) {
       out.push({
         ...bs,
         wallId: w1Id,
-        corners: bs.corners.map((c) => ({
-          u: clampNum(c.u / tSplit, 0, 1),
-          zMm: c.zMm,
-        })) as WallBacksplash['corners'],
+        corners: leftCorners,
+        settings: bs.settings ? { ...bs.settings } : undefined,
+        patternOffsetMm: bs.patternOffsetMm ? { ...bs.patternOffsetMm } : undefined,
       });
-    } else {
+    }
+    if (rightCorners) {
       out.push({
         ...bs,
+        id: leftCorners ? uid('bs') : bs.id,
         wallId: w2Id,
-        corners: bs.corners.map((c) => ({
-          u: clampNum((c.u - tSplit) / Math.max(0.01, 1 - tSplit), 0, 1),
-          zMm: c.zMm,
-        })) as WallBacksplash['corners'],
+        corners: rightCorners,
+        settings: bs.settings ? { ...bs.settings } : undefined,
+        patternOffsetMm: bs.patternOffsetMm ? { ...bs.patternOffsetMm } : undefined,
       });
     }
   }
   return out;
+}
+
+export interface BacksplashElevPtMm {
+  xMm: number;
+  zMm: number;
+}
+
+function orient2dMm(a: BacksplashElevPtMm, b: BacksplashElevPtMm, c: BacksplashElevPtMm): number {
+  return (b.xMm - a.xMm) * (c.zMm - a.zMm) - (b.zMm - a.zMm) * (c.xMm - a.xMm);
+}
+
+function onSegment2dMm(a: BacksplashElevPtMm, b: BacksplashElevPtMm, p: BacksplashElevPtMm): boolean {
+  const eps = 1e-3;
+  return (
+    p.xMm >= Math.min(a.xMm, b.xMm) - eps &&
+    p.xMm <= Math.max(a.xMm, b.xMm) + eps &&
+    p.zMm >= Math.min(a.zMm, b.zMm) - eps &&
+    p.zMm <= Math.max(a.zMm, b.zMm) + eps
+  );
+}
+
+function segmentsIntersect2dMm(
+  a: BacksplashElevPtMm,
+  b: BacksplashElevPtMm,
+  c: BacksplashElevPtMm,
+  d: BacksplashElevPtMm
+): boolean {
+  const o1 = orient2dMm(a, b, c);
+  const o2 = orient2dMm(a, b, d);
+  const o3 = orient2dMm(c, d, a);
+  const o4 = orient2dMm(c, d, b);
+  const eps = 1e-3;
+
+  if (((o1 > eps && o2 < -eps) || (o1 < -eps && o2 > eps)) && ((o3 > eps && o4 < -eps) || (o3 < -eps && o4 > eps))) {
+    return true;
+  }
+  if (Math.abs(o1) <= eps && onSegment2dMm(a, b, c)) return true;
+  if (Math.abs(o2) <= eps && onSegment2dMm(a, b, d)) return true;
+  if (Math.abs(o3) <= eps && onSegment2dMm(c, d, a)) return true;
+  if (Math.abs(o4) <= eps && onSegment2dMm(c, d, b)) return true;
+  return false;
+}
+
+export function validateAndNormalizeBacksplashQuad(
+  points: readonly BacksplashElevPtMm[],
+  wallLenMm: number,
+  wallHeightMm: number
+):
+  | {
+      ok: true;
+      corners: [BacksplashCorner, BacksplashCorner, BacksplashCorner, BacksplashCorner];
+      metrics: ReturnType<typeof computeBacksplashMetrics>;
+    }
+  | { ok: false; error: string } {
+  if (points.length !== 4 || wallLenMm <= 0 || wallHeightMm <= 0) {
+    return { ok: false, error: 'Place 4 corners (A, B, C, D) inside the wall bounds.' };
+  }
+  const maxH = Math.max(100, wallHeightMm);
+  const clamped = points.map((p) => ({
+    xMm: clampNum(p.xMm, 0, wallLenMm),
+    zMm: Math.round(clampNum(p.zMm, 0, maxH)),
+  }));
+
+  for (let i = 0; i < 4; i++) {
+    for (let j = i + 1; j < 4; j++) {
+      if (Math.hypot(clamped[i].xMm - clamped[j].xMm, clamped[i].zMm - clamped[j].zMm) < 8) {
+        return { ok: false, error: 'Backsplash corners must be distinct points.' };
+      }
+    }
+  }
+
+  // Reject bow-tie / self-intersecting click order where opposite edges cross
+  if (
+    segmentsIntersect2dMm(clamped[0], clamped[1], clamped[2], clamped[3]) ||
+    segmentsIntersect2dMm(clamped[1], clamped[2], clamped[3], clamped[0])
+  ) {
+    return { ok: false, error: 'Backsplash corners cannot cross or self-intersect.' };
+  }
+
+  const rawCorners = clamped.map((p) =>
+    clampBacksplashCorner(
+      { u: clampNum(p.xMm / wallLenMm, 0, 1), zMm: p.zMm },
+      maxH
+    )
+  ) as [BacksplashCorner, BacksplashCorner, BacksplashCorner, BacksplashCorner];
+
+  const normalized = ensureNonCrossingQuadCorners(rawCorners, wallLenMm).map((c) =>
+    clampBacksplashCorner(c, maxH)
+  ) as [BacksplashCorner, BacksplashCorner, BacksplashCorner, BacksplashCorner];
+
+  const metrics = computeBacksplashMetrics(normalized, wallLenMm);
+  let twiceArea = 0;
+  for (let i = 0; i < normalized.length; i++) {
+    const a = normalized[i];
+    const b = normalized[(i + 1) % normalized.length];
+    twiceArea += a.u * wallLenMm * b.zMm - b.u * wallLenMm * a.zMm;
+  }
+  if (metrics.widthMm < 50 || metrics.heightMm < 50 || Math.abs(twiceArea) < 500) {
+    return { ok: false, error: 'Backsplash must span at least 50 mm in both width and height.' };
+  }
+
+  return { ok: true, corners: normalized, metrics };
+}
+
+export interface BacksplashConsolidatedSegmentInput {
+  wallId: string;
+  face: 'left' | 'right';
+  startRunS: number;
+  endRunS: number;
+  lengthMm: number;
+  wallHeightMm: number;
+  wallArcLenMm: number;
+  sameDir: boolean;
+}
+
+interface RunPt {
+  s: number;
+  z: number;
+}
+
+function clipPolyAgainstHalfPlaneS(
+  poly: readonly RunPt[],
+  boundaryS: number,
+  keepGreaterEqual: boolean
+): RunPt[] {
+  if (poly.length === 0) return [];
+  const inside = (p: RunPt) => (keepGreaterEqual ? p.s >= boundaryS - 1e-4 : p.s <= boundaryS + 1e-4);
+  const intersect = (a: RunPt, b: RunPt): RunPt => {
+    const ds = b.s - a.s;
+    const t = Math.abs(ds) < 1e-6 ? 0.5 : clampNum((boundaryS - a.s) / ds, 0, 1);
+    return { s: boundaryS, z: a.z + (b.z - a.z) * t };
+  };
+  const out: RunPt[] = [];
+  for (let i = 0; i < poly.length; i++) {
+    const curr = poly[i];
+    const prev = poly[(i + poly.length - 1) % poly.length];
+    const currIn = inside(curr);
+    const prevIn = inside(prev);
+    if (currIn) {
+      if (!prevIn) out.push(intersect(prev, curr));
+      out.push(curr);
+    } else if (prevIn) {
+      out.push(intersect(prev, curr));
+    }
+  }
+  const deduped: RunPt[] = [];
+  for (const pt of out) {
+    const last = deduped[deduped.length - 1];
+    if (!last || Math.hypot(pt.s - last.s, pt.z - last.z) > 0.5) {
+      deduped.push(pt);
+    }
+  }
+  if (
+    deduped.length > 1 &&
+    Math.hypot(deduped[0].s - deduped[deduped.length - 1].s, deduped[0].z - deduped[deduped.length - 1].z) <= 0.5
+  ) {
+    deduped.pop();
+  }
+  return deduped;
+}
+
+function reducePolygonToQuad(poly: readonly RunPt[]): [RunPt, RunPt, RunPt, RunPt] | null {
+  if (poly.length < 3) return null;
+  const pts = poly.map((p) => ({ ...p }));
+  while (pts.length > 4) {
+    let minArea = Infinity;
+    let dropIdx = 0;
+    for (let i = 0; i < pts.length; i++) {
+      const a = pts[(i + pts.length - 1) % pts.length];
+      const b = pts[i];
+      const c = pts[(i + 1) % pts.length];
+      const twice = Math.abs((b.s - a.s) * (c.z - a.z) - (b.z - a.z) * (c.s - a.s));
+      if (twice < minArea) {
+        minArea = twice;
+        dropIdx = i;
+      }
+    }
+    pts.splice(dropIdx, 1);
+  }
+  if (pts.length === 3) {
+    let bestIdx = 0;
+    let bestLen = -1;
+    for (let i = 0; i < 3; i++) {
+      const a = pts[i];
+      const b = pts[(i + 1) % 3];
+      const len = Math.hypot(b.s - a.s, b.z - a.z);
+      if (len > bestLen) {
+        bestLen = len;
+        bestIdx = i;
+      }
+    }
+    const a = pts[bestIdx];
+    const b = pts[(bestIdx + 1) % 3];
+    pts.splice(bestIdx + 1, 0, { s: (a.s + b.s) / 2, z: (a.z + b.z) / 2 });
+  }
+  return [pts[0], pts[1], pts[2], pts[3]];
+}
+
+export function splitBacksplashAcrossConsolidatedSegments(
+  runCorners: readonly { sMm: number; zMm: number }[],
+  segments: readonly BacksplashConsolidatedSegmentInput[]
+): Array<{
+  wallId: string;
+  face: 'left' | 'right';
+  corners: [BacksplashCorner, BacksplashCorner, BacksplashCorner, BacksplashCorner];
+}> {
+  if (runCorners.length !== 4) return [];
+  const basePoly: RunPt[] = runCorners.map((c) => ({ s: c.sMm, z: c.zMm }));
+  const result: Array<{
+    wallId: string;
+    face: 'left' | 'right';
+    corners: [BacksplashCorner, BacksplashCorner, BacksplashCorner, BacksplashCorner];
+  }> = [];
+
+  for (const seg of segments) {
+    const clipLeft = clipPolyAgainstHalfPlaneS(basePoly, seg.startRunS, true);
+    const clipBoth = clipPolyAgainstHalfPlaneS(clipLeft, seg.endRunS, false);
+    const quad = reducePolygonToQuad(clipBoth);
+    if (!quad) continue;
+
+    const segH = Math.max(100, seg.wallHeightMm);
+    const segArc = Math.max(10, seg.wallArcLenMm);
+    const segCorners = quad.map((pt) => {
+      const localS = seg.sameDir ? pt.s - seg.startRunS : seg.endRunS - pt.s;
+      return clampBacksplashCorner(
+        {
+          u: clampNum(localS / segArc, 0, 1),
+          zMm: clampNum(pt.z, 0, segH),
+        },
+        segH
+      );
+    }) as [BacksplashCorner, BacksplashCorner, BacksplashCorner, BacksplashCorner];
+
+    const normalized = ensureNonCrossingQuadCorners(segCorners, seg.lengthMm).map((c) =>
+      clampBacksplashCorner(c, segH)
+    ) as [BacksplashCorner, BacksplashCorner, BacksplashCorner, BacksplashCorner];
+
+    const metrics = computeBacksplashMetrics(normalized, seg.lengthMm);
+    if (metrics.widthMm < 50 || metrics.heightMm < 50 || metrics.areaM2 <= 0) continue;
+
+    result.push({
+      wallId: seg.wallId,
+      face: seg.face,
+      corners: normalized,
+    });
+  }
+
+  return result;
 }

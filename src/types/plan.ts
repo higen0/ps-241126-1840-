@@ -84,6 +84,8 @@ export interface BacksplashCorner {
   zMm: number; // vertical elevation above floor in mm
 }
 
+export type BacksplashPatternOrigin = 'bottom' | 'top' | 'corner_a' | 'center';
+
 export interface WallBacksplash {
   id: string;
   name: string;
@@ -95,6 +97,8 @@ export interface WallBacksplash {
   secondaryColor?: string;
   textureScale: number;
   textureRotDeg: number;
+  patternOrigin?: BacksplashPatternOrigin;
+  patternOffsetMm?: { x: number; y: number };
   settings?: SurfaceMaterialSettings;
   thicknessMm?: number;
   visible: boolean;
@@ -108,6 +112,7 @@ export type EditorTool =
   | 'wall_arc'
   | 'split_wall'
   | 'chimney'
+  | 'backsplash'
   | 'railing'
   | 'door'
   | 'window'

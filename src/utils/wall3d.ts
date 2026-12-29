@@ -10,6 +10,7 @@ import {
 import {
   applyPlanarUVTransform,
   clampNum,
+  resolveBacksplashPatternOriginMm,
   resolvePatternMetrics,
   type ResolvedPatternMetrics,
 } from './materialPattern';
@@ -297,6 +298,204 @@ function buildMergedClusterHolePaths(cluster: WallOpeningCutout[]): THREE.Path[]
   return paths;
 }
 
+function subtractBlockedSpansFromRange(
+  yLow: number,
+  yHigh: number,
+  blocked: Array<[number, number]>,
+  minSpan = 0.005
+): Array<[number, number]> {
+  if (yHigh - yLow <= minSpan) return [];
+  const sorted = blocked
+    .map(([a, b]): [number, number] => [Math.max(yLow, Math.min(yHigh, a)), Math.max(yLow, Math.min(yHigh, b))])
+    .filter(([a, b]) => b > a + 1e-4)
+    .sort((a, b) => a[0] - b[0]);
+
+  const spans: Array<[number, number]> = [];
+  let cursor = yLow;
+  for (const [b1, b2] of sorted) {
+    if (b1 > cursor + minSpan) {
+      spans.push([cursor, b1]);
+    }
+    cursor = Math.max(cursor, b2);
+  }
+  if (yHigh > cursor + minSpan) {
+    spans.push([cursor, yHigh]);
+  }
+  return spans;
+}
+
+function computePolyYIntervalsAtX(
+  poly: ReadonlyArray<{ x: number; y: number }>,
+  x: number
+): Array<[number, number]> {
+  const ys: number[] = [];
+  for (let i = 0; i < poly.length; i++) {
+    const a = poly[i];
+    const b = poly[(i + 1) % poly.length];
+    if ((a.x <= x && b.x > x) || (b.x <= x && a.x > x)) {
+      const t = (x - a.x) / (b.x - a.x);
+      ys.push(a.y + t * (b.y - a.y));
+    }
+  }
+  ys.sort((a, b) => a - b);
+  const intervals: Array<[number, number]> = [];
+  for (let i = 0; i + 1 < ys.length; i += 2) {
+    if (ys[i + 1] > ys[i] + 1e-4) {
+      intervals.push([ys[i], ys[i + 1]]);
+    }
+  }
+  return intervals;
+}
+
+function buildCutoutClippedBacksplashShapes(
+  rawPts: ReadonlyArray<{ x: number; y: number }>,
+  cutouts: readonly WallOpeningCutout[]
+): THREE.Shape[] {
+  if (rawPts.length < 3) return [];
+  let signedArea = 0;
+  for (let i = 0; i < rawPts.length; i++) {
+    const a = rawPts[i];
+    const b = rawPts[(i + 1) % rawPts.length];
+    signedArea += a.x * b.y - b.x * a.y;
+  }
+  const pts = signedArea >= 0 ? [...rawPts] : [...rawPts].reverse();
+
+  const minX = Math.min(...pts.map((p) => p.x));
+  const maxX = Math.max(...pts.map((p) => p.x));
+  const minY = Math.min(...pts.map((p) => p.y));
+  const maxY = Math.max(...pts.map((p) => p.y));
+
+  const overlapping = cutouts.filter(
+    (c) => c.x2 > minX + 0.002 && c.x1 < maxX - 0.002 && c.y2 > minY + 0.002 && c.y1 < maxY - 0.002
+  );
+
+  if (overlapping.length === 0) {
+    const shape = new THREE.Shape();
+    shape.moveTo(pts[0].x, pts[0].y);
+    for (let i = 1; i < pts.length; i++) {
+      shape.lineTo(pts[i].x, pts[i].y);
+    }
+    shape.closePath();
+    return [shape];
+  }
+
+  const rawXs: number[] = [];
+  for (const p of pts) rawXs.push(p.x);
+  for (const c of overlapping) {
+    rawXs.push(clampNum(c.x1, minX, maxX));
+    rawXs.push(clampNum(c.x2, minX, maxX));
+    if (isNonRectangularCutout(c.op)) {
+      const subSteps = 16;
+      for (let k = 1; k < subSteps; k++) {
+        rawXs.push(clampNum(c.x1 + ((c.x2 - c.x1) * k) / subSteps, minX, maxX));
+      }
+    }
+    for (let i = 0; i < pts.length; i++) {
+      const a = pts[i];
+      const b = pts[(i + 1) % pts.length];
+      if (Math.abs(b.x - a.x) <= 1e-4 || Math.abs(b.y - a.y) <= 1e-4) continue;
+      for (const hy of [c.y1, c.y2]) {
+        const t = (hy - a.y) / (b.y - a.y);
+        if (t > 1e-4 && t < 1 - 1e-4) {
+          const ix = a.x + t * (b.x - a.x);
+          if (ix > minX && ix < maxX) rawXs.push(ix);
+        }
+      }
+    }
+  }
+  rawXs.sort((a, b) => a - b);
+  const xs: number[] = [];
+  for (const x of rawXs) {
+    if (xs.length === 0 || x - xs[xs.length - 1] > 1e-4) {
+      xs.push(x);
+    }
+  }
+
+  const shapes: THREE.Shape[] = [];
+  for (let xi = 0; xi + 1 < xs.length; xi++) {
+    const xL = xs[xi];
+    const xR = xs[xi + 1];
+    if (xR - xL < 0.001) continue;
+    const xMid = (xL + xR) / 2;
+    const probeL = Math.min(xMid, xL + 1e-5);
+    const probeR = Math.max(xMid, xR - 1e-5);
+
+    const midPolys = computePolyYIntervalsAtX(pts, xMid);
+    if (midPolys.length === 0) continue;
+    const lPolys = computePolyYIntervalsAtX(pts, probeL);
+    const rPolys = computePolyYIntervalsAtX(pts, probeR);
+
+    const blockedMid: Array<{ c: WallOpeningCutout; span: [number, number] }> = [];
+    for (const c of overlapping) {
+      const sp = getCutoutVerticalSpanAtX(c, xMid);
+      if (sp) blockedMid.push({ c, span: sp });
+    }
+
+    for (let pi = 0; pi < midPolys.length; pi++) {
+      const [polyBotM, polyTopM] = midPolys[pi];
+      const polyL = lPolys[Math.min(pi, lPolys.length - 1)] ?? [polyBotM, polyTopM];
+      const polyR = rPolys[Math.min(pi, rPolys.length - 1)] ?? [polyBotM, polyTopM];
+
+      const solidSpans = subtractBlockedSpansFromRange(
+        polyBotM,
+        polyTopM,
+        blockedMid.map((b) => b.span),
+        0.004
+      );
+      for (const [midBot, midTop] of solidSpans) {
+        const botCut = blockedMid.find((b) => Math.abs(b.span[1] - midBot) < 2e-4)?.c;
+        const topCut = blockedMid.find((b) => Math.abs(b.span[0] - midTop) < 2e-4)?.c;
+
+        const evalBot = (x: number, pBot: number, pTop: number): number => {
+          if (!botCut) return pBot;
+          const sp = getCutoutVerticalSpanAtX(botCut, x);
+          return sp ? clampNum(sp[1], pBot, pTop) : pBot;
+        };
+        const evalTop = (x: number, pBot: number, pTop: number): number => {
+          if (!topCut) return pTop;
+          const sp = getCutoutVerticalSpanAtX(topCut, x);
+          return sp ? clampNum(sp[0], pBot, pTop) : pTop;
+        };
+
+        const yBotL = evalBot(probeL, polyL[0], polyL[1]);
+        const yTopL = Math.max(yBotL, evalTop(probeL, polyL[0], polyL[1]));
+        const yBotR = evalBot(probeR, polyR[0], polyR[1]);
+        const yTopR = Math.max(yBotR, evalTop(probeR, polyR[0], polyR[1]));
+
+        if (yTopL - yBotL + (yTopR - yBotR) < 0.006) continue;
+
+        const ringRaw = [
+          { x: xL, y: yBotL },
+          { x: xR, y: yBotR },
+          { x: xR, y: yTopR },
+          { x: xL, y: yTopL },
+        ];
+        const ring: Array<{ x: number; y: number }> = [];
+        for (const pt of ringRaw) {
+          const prev = ring[ring.length - 1];
+          if (!prev || Math.hypot(pt.x - prev.x, pt.y - prev.y) > 1e-4) {
+            ring.push(pt);
+          }
+        }
+        if (ring.length > 1 && Math.hypot(ring[0].x - ring[ring.length - 1].x, ring[0].y - ring[ring.length - 1].y) <= 1e-4) {
+          ring.pop();
+        }
+        if (ring.length < 3) continue;
+
+        const shape = new THREE.Shape();
+        shape.moveTo(ring[0].x, ring[0].y);
+        for (let i = 1; i < ring.length; i++) {
+          shape.lineTo(ring[i].x, ring[i].y);
+        }
+        shape.closePath();
+        shapes.push(shape);
+      }
+    }
+  }
+
+  return shapes;
+}
+
 function subtractSolidIntervals(
   totalLen: number,
   blocked: Array<[number, number]>
@@ -494,6 +693,12 @@ export function buildWall3DGroup(
         }
       }
     }
+    for (const bs of hostBacksplashes) {
+      priorityBreaks.push(
+        clampNum(Math.min(...bs.corners.map((c) => c.u)), 0, 1),
+        clampNum(Math.max(...bs.corners.map((c) => c.u)), 0, 1)
+      );
+    }
     const baseBreaks: number[] = [];
     for (let i = 1; i < baseSteps; i++) {
       const t = i / baseSteps;
@@ -609,8 +814,10 @@ export function buildWall3DGroup(
         wallGroup.add(segMesh);
       }
 
-      // Attach any backsplashes overlapping this curved wall arc segment
+      // Attach any backsplashes overlapping this curved wall arc segment (cut out around openings)
       if (hostBacksplashes.length > 0 && opts.buildBacksplashMaterial) {
+        const chordNormalX = -segDz / segLen;
+        const chordNormalZ = segDx / segLen;
         for (const bs of hostBacksplashes) {
           const minU = Math.min(...bs.corners.map((c) => c.u));
           const maxU = Math.max(...bs.corners.map((c) => c.u));
@@ -637,43 +844,59 @@ export function buildWall3DGroup(
           if (zVals.length < 2) continue;
           const yLow = clampNum(Math.min(...zVals) / 1000, 0, wallH);
           const yHigh = clampNum(Math.max(...zVals) / 1000, 0, wallH);
-          const spanH = yHigh - yLow;
-          if (spanH < 0.008) continue;
-          const bsSegGeo = new THREE.BoxGeometry(segLen + 0.002, spanH, bsThick);
-          const posAttr = bsSegGeo.getAttribute('position') as THREE.BufferAttribute;
-          const uvAttr = bsSegGeo.getAttribute('uv') as THREE.BufferAttribute;
+          const bsSpans =
+            blockedSpans.length > 0
+              ? subtractBlockedSpansFromRange(yLow, yHigh, blockedSpans, 0.005)
+              : yHigh - yLow >= 0.008
+                ? ([[yLow, yHigh]] as Array<[number, number]>)
+                : [];
+          if (bsSpans.length === 0) continue;
+
+          const bsOrigin = resolveBacksplashPatternOriginMm(bs, arcLenM * 1000, wallH * 1000);
+          const bsOriginXM = bsOrigin.viewOriginXMm / 1000;
+          const bsOriginYM = bsOrigin.originZMm / 1000;
           const segStartM = t0 * arcLenM;
-          const segMidY = (yLow + yHigh) / 2;
           const theta = (bsMetrics.rotDeg * Math.PI) / 180;
           const cos = Math.cos(theta);
           const sin = Math.sin(theta);
           const safeW = Math.max(0.02, bsMetrics.repeatWidthM);
           const safeH = Math.max(0.02, bsMetrics.repeatHeightM);
-          for (let vi = 0; vi < posAttr.count; vi++) {
-            const uM = segStartM + posAttr.getX(vi) + (segLen + 0.002) / 2;
-            const vM = segMidY + posAttr.getY(vi);
-            const ru = uM * cos - vM * sin;
-            const rv = uM * sin + vM * cos;
-            uvAttr.setXY(vi, ru / safeW, rv / safeH);
-          }
-          uvAttr.needsUpdate = true;
-          const cMid = getWallCenterlinePoint(wall, tMid);
-          const faceOffsetM =
+          const faceOffFromSegCenter =
             bs.face === 'left'
-              ? leftM + bsThick / 2 + 0.0015
-              : rightM - bsThick / 2 - 0.0015;
-          const bsSegMesh = new THREE.Mesh(bsSegGeo, bsMat);
-          bsSegMesh.name = `Backsplash_${bs.id}`;
-          bsSegMesh.userData = { kind: 'backsplash', id: bs.id, wallId: wall.id, face: bs.face };
-          bsSegMesh.position.set(
-            cMid.point.x / 1000 + cMid.normal.x * faceOffsetM,
-            segMidY,
-            cMid.point.y / 1000 + cMid.normal.y * faceOffsetM
-          );
-          bsSegMesh.rotation.y = -ang;
-          bsSegMesh.castShadow = opts.castShadows;
-          bsSegMesh.receiveShadow = opts.castShadows;
-          wallGroup.add(bsSegMesh);
+              ? thick / 2 + bsThick / 2 + 0.0015
+              : -thick / 2 - bsThick / 2 - 0.0015;
+
+          for (const [yA, yB] of bsSpans) {
+            const spanH = yB - yA;
+            if (spanH < 0.005) continue;
+            const bsSegGeo = new THREE.BoxGeometry(segLen + 0.0005, spanH, bsThick);
+            const posAttr = bsSegGeo.getAttribute('position') as THREE.BufferAttribute;
+            const uvAttr = bsSegGeo.getAttribute('uv') as THREE.BufferAttribute;
+            const segMidY = (yA + yB) / 2;
+            for (let vi = 0; vi < posAttr.count; vi++) {
+              const uM = segStartM + posAttr.getX(vi) + (segLen + 0.0005) / 2;
+              const vM = segMidY + posAttr.getY(vi);
+              const viewUM = bs.face === 'right' ? arcLenM - uM : uM;
+              const dxM = viewUM - bsOriginXM;
+              const dyM = vM - bsOriginYM;
+              const ru = dxM * cos - dyM * sin;
+              const rv = dxM * sin + dyM * cos;
+              uvAttr.setXY(vi, ru / safeW, rv / safeH);
+            }
+            uvAttr.needsUpdate = true;
+            const bsSegMesh = new THREE.Mesh(bsSegGeo, bsMat);
+            bsSegMesh.name = `Backsplash_${bs.id}`;
+            bsSegMesh.userData = { kind: 'backsplash', id: bs.id, wallId: wall.id, face: bs.face };
+            bsSegMesh.position.set(
+              midX + chordNormalX * faceOffFromSegCenter,
+              segMidY,
+              midZ + chordNormalZ * faceOffFromSegCenter
+            );
+            bsSegMesh.rotation.y = -ang;
+            bsSegMesh.castShadow = opts.castShadows;
+            bsSegMesh.receiveShadow = opts.castShadows;
+            wallGroup.add(bsSegMesh);
+          }
         }
       }
 
@@ -894,7 +1117,7 @@ export function buildWall3DGroup(
   wallMesh.receiveShadow = opts.castShadows;
   wallWrapper.add(wallMesh);
 
-  // Wall-attached decorative backsplashes (non-structural thin quad slabs flush on host face)
+  // Wall-attached decorative backsplashes (non-structural thin quad slabs flush on host face, cut out around openings)
   if (hostBacksplashes.length > 0 && opts.buildBacksplashMaterial) {
     for (const bs of hostBacksplashes) {
       const pts = bs.corners.map((c) => ({
@@ -907,19 +1130,15 @@ export function buildWall3DGroup(
       const maxY = Math.max(...pts.map((p) => p.y));
       if (maxX - minX < 0.01 || maxY - minY < 0.01) continue;
 
-      const bsShape = new THREE.Shape();
-      bsShape.moveTo(pts[0].x, pts[0].y);
-      bsShape.lineTo(pts[1].x, pts[1].y);
-      bsShape.lineTo(pts[2].x, pts[2].y);
-      bsShape.lineTo(pts[3].x, pts[3].y);
-      bsShape.closePath();
+      const bsShapes = buildCutoutClippedBacksplashShapes(pts, cutouts);
+      if (bsShapes.length === 0) continue;
 
       const bsThick = clampNum((bs.thicknessMm ?? 5) / 1000, 0.003, 0.025);
-      const bsGeo = new THREE.ExtrudeGeometry(bsShape, {
+      const bsGeo = new THREE.ExtrudeGeometry(bsShapes, {
         depth: bsThick,
         bevelEnabled: false,
       });
-      const zShift = bs.face === 'left' ? leftM + 0.001 : rightM - bsThick - 0.001;
+      const zShift = bs.face === 'left' ? leftM + 0.0015 : rightM - bsThick - 0.0015;
       bsGeo.translate(0, 0, zShift);
 
       const bsMetrics = resolvePatternMetrics(bs.material, {
@@ -929,11 +1148,19 @@ export function buildWall3DGroup(
         textureRotDeg: bs.textureRotDeg,
         settings: bs.settings,
       });
+      const bsOrigin = resolveBacksplashPatternOriginMm(bs, len * 1000, wallH * 1000);
       applyPlanarUVTransform(
         bsGeo,
         bsMetrics.repeatWidthM,
         bsMetrics.repeatHeightM,
-        bsMetrics.rotDeg
+        bsMetrics.rotDeg,
+        0,
+        undefined,
+        {
+          originViewXM: bsOrigin.viewOriginXMm / 1000,
+          originYM: bsOrigin.originZMm / 1000,
+          wallLenForMirrorM: bs.face === 'right' ? len : undefined,
+        }
       );
 
       const bsMat = opts.buildBacksplashMaterial(bs, bsMetrics);

@@ -23,6 +23,7 @@ import {
   resolveChimneyFaceColors,
 } from '../utils/geometry';
 import { cloneLightsWithFreshIds } from '../utils/lighting';
+import { remapBacksplashesOnWallResize } from '../utils/materialPattern';
 import { uid } from '../utils/units';
 import {
   DEFAULT_KEYBINDS,
@@ -130,7 +131,49 @@ function normalizeProject(raw: Project): Project {
       walls: Array.isArray(lvl.walls) ? lvl.walls : [],
       rooms: Array.isArray(lvl.rooms) ? lvl.rooms : [],
       openings: Array.isArray(lvl.openings) ? lvl.openings : [],
-      backsplashes: Array.isArray(lvl.backsplashes) ? lvl.backsplashes : [],
+      backsplashes: Array.isArray(lvl.backsplashes)
+        ? lvl.backsplashes
+            .filter(
+              (b): b is WallBacksplash =>
+                Boolean(b && b.wallId && Array.isArray(b.corners) && b.corners.length === 4)
+            )
+            .map((b) => ({
+              ...b,
+              id: b.id || uid('bs'),
+              name: b.name || 'Backsplash',
+              face: b.face === 'right' ? 'right' : 'left',
+              corners: b.corners.map((c) => ({
+                u:
+                  typeof c?.u === 'number' && Number.isFinite(c.u)
+                    ? Math.max(0, Math.min(1, c.u))
+                    : 0,
+                zMm:
+                  typeof c?.zMm === 'number' && Number.isFinite(c.zMm)
+                    ? Math.max(0, c.zMm)
+                    : 0,
+              })) as WallBacksplash['corners'],
+              material: b.material || 'subway_tile',
+              color: b.color || '#FFFFFF',
+              textureScale:
+                typeof b.textureScale === 'number' && Number.isFinite(b.textureScale)
+                  ? b.textureScale
+                  : 1,
+              textureRotDeg:
+                typeof b.textureRotDeg === 'number' && Number.isFinite(b.textureRotDeg)
+                  ? b.textureRotDeg
+                  : 0,
+              patternOrigin: b.patternOrigin ?? 'bottom',
+              patternOffsetMm: b.patternOffsetMm
+                ? {
+                    x: Number.isFinite(b.patternOffsetMm.x) ? b.patternOffsetMm.x : 0,
+                    y: Number.isFinite(b.patternOffsetMm.y) ? b.patternOffsetMm.y : 0,
+                  }
+                : undefined,
+              settings: b.settings ? { ...b.settings } : undefined,
+              visible: b.visible !== false,
+              locked: Boolean(b.locked),
+            }))
+        : [],
       curtains: Array.isArray(lvl.curtains) ? lvl.curtains : [],
       people: Array.isArray(lvl.people) ? lvl.people : [],
       measurements: Array.isArray(lvl.measurements) ? lvl.measurements : [],
@@ -241,6 +284,22 @@ function loadSavedKeybinds(): KeybindMap {
   return { ...DEFAULT_KEYBINDS };
 }
 
+const serializedProjectCache = new WeakMap<Project, string>();
+
+function serializeProjectsForStorage(projects: Project[]): string {
+  const parts = new Array<string>(projects.length);
+  for (let i = 0; i < projects.length; i++) {
+    const proj = projects[i];
+    let json = serializedProjectCache.get(proj);
+    if (json === undefined) {
+      json = JSON.stringify(stripInlineGlbForStorage(proj));
+      serializedProjectCache.set(proj, json);
+    }
+    parts[i] = json;
+  }
+  return `[${parts.join(',')}]`;
+}
+
 export function usePlanState() {
   const { user, getIdToken } = useAuth();
   const [initialState] = useState(() => loadSavedProjects());
@@ -268,6 +327,9 @@ export function usePlanState() {
   const [graphicsSettings, setGraphicsSettings] = useState<GraphicsSettings>(() => loadGraphicsSettings());
   const [selection, setSelection] = useState<SelectionTarget[]>([]);
   const [clipboard, setClipboard] = useState<{
+    walls: Wall[];
+    openings: Opening[];
+    backsplashes: WallBacksplash[];
     furniture: FurnitureInstance[];
     people: PersonInstance[];
     curtains: Curtain[];
@@ -312,22 +374,47 @@ export function usePlanState() {
       hasMountedSaveRef.current = true;
       return;
     }
+    if (previewProject !== null) return;
     setSaveStatus('saving');
-    const timer = window.setTimeout(() => {
+
+    type IdleWindow = Window & {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+      cancelIdleCallback?: (id: number) => void;
+    };
+    const win = window as IdleWindow;
+    let idleId: number | undefined;
+    let idleFallbackTimer: number | undefined;
+
+    const performWrite = () => {
       try {
-        const compactProjects = projects.map(stripInlineGlbForStorage);
-        const compactActive = stripInlineGlbForStorage(project);
-        localStorage.setItem(PROJECTS_STORAGE_KEY, JSON.stringify(compactProjects));
+        const serialized = serializeProjectsForStorage(projects);
+        localStorage.setItem(PROJECTS_STORAGE_KEY, serialized);
         localStorage.setItem(ACTIVE_ID_STORAGE_KEY, project.id);
-        localStorage.setItem(LEGACY_STORAGE_KEY, JSON.stringify(compactActive));
       } catch {
         // ignore quota errors
       } finally {
         if (!user) setSaveStatus('saved');
       }
-    }, 200);
-    return () => window.clearTimeout(timer);
-  }, [projects, project, user]);
+    };
+
+    const timer = window.setTimeout(() => {
+      if (typeof win.requestIdleCallback === 'function') {
+        idleId = win.requestIdleCallback(performWrite, { timeout: 1000 });
+      } else {
+        idleFallbackTimer = window.setTimeout(performWrite, 0);
+      }
+    }, 500);
+
+    return () => {
+      window.clearTimeout(timer);
+      if (idleId !== undefined && typeof win.cancelIdleCallback === 'function') {
+        win.cancelIdleCallback(idleId);
+      }
+      if (idleFallbackTimer !== undefined) {
+        window.clearTimeout(idleFallbackTimer);
+      }
+    };
+  }, [projects, project, previewProject, user]);
 
   useEffect(() => {
     try {
@@ -425,6 +512,7 @@ export function usePlanState() {
   // Debounced auto-save of dirty project to PostgreSQL when signed in
   useEffect(() => {
     if (!user) return;
+    if (previewProject !== null) return;
     setSaveStatus('saving');
     dirtyProjectIdsRef.current.add(project.id);
     const timer = window.setTimeout(async () => {
@@ -445,7 +533,7 @@ export function usePlanState() {
       setSaveStatus('saved');
     }, 650);
     return () => window.clearTimeout(timer);
-  }, [user, project, projects, authedFetch]);
+  }, [user, project, projects, previewProject, authedFetch]);
 
   const updateKeybinds = useCallback(
     (next: KeybindMap) => {
@@ -857,16 +945,42 @@ export function usePlanState() {
 
   const copySelected = useCallback(() => {
     if (selection.length === 0) return;
+    const wIds = new Set(selection.filter((s) => s.kind === 'wall').map((s) => s.id));
+    const bIds = new Set(selection.filter((s) => s.kind === 'backsplash').map((s) => s.id));
     const fIds = new Set(selection.filter((s) => s.kind === 'furniture').map((s) => s.id));
     const pIds = new Set(selection.filter((s) => s.kind === 'person').map((s) => s.id));
     const cIds = new Set(selection.filter((s) => s.kind === 'curtain').map((s) => s.id));
     const aIds = new Set(selection.filter((s) => s.kind === 'arch').map((s) => s.id));
 
+    const walls = activeLevel.walls.filter((w) => wIds.has(w.id));
+    const openings = activeLevel.openings.filter((o) => wIds.has(o.wallId));
+    const backsplashes = (activeLevel.backsplashes ?? []).filter(
+      (b) => bIds.has(b.id) || wIds.has(b.wallId)
+    );
+    const furniture = activeLevel.furniture.filter((f) => fIds.has(f.id));
+    const people = activeLevel.people.filter((p) => pIds.has(p.id));
+    const curtains = activeLevel.curtains.filter((c) => cIds.has(c.id));
+    const archElements = activeLevel.archElements.filter((a) => aIds.has(a.id));
+
+    if (
+      walls.length === 0 &&
+      backsplashes.length === 0 &&
+      furniture.length === 0 &&
+      people.length === 0 &&
+      curtains.length === 0 &&
+      archElements.length === 0
+    ) {
+      return;
+    }
+
     setClipboard({
-      furniture: activeLevel.furniture.filter((f) => fIds.has(f.id)),
-      people: activeLevel.people.filter((p) => pIds.has(p.id)),
-      curtains: activeLevel.curtains.filter((c) => cIds.has(c.id)),
-      archElements: activeLevel.archElements.filter((a) => aIds.has(a.id)),
+      walls,
+      openings,
+      backsplashes,
+      furniture,
+      people,
+      curtains,
+      archElements,
     });
   }, [selection, activeLevel]);
 
@@ -875,6 +989,62 @@ export function usePlanState() {
       if (!clipboard) return;
       const newSelection: SelectionTarget[] = [];
       updateActiveLevel((lvl) => {
+        const wallIdMap = new Map<string, string>();
+        const newWalls: Wall[] = clipboard.walls.map((w) => {
+          const id = uid('wall');
+          wallIdMap.set(w.id, id);
+          newSelection.push({ kind: 'wall', id });
+          return {
+            ...w,
+            id,
+            start: { x: w.start.x + offsetMm, y: w.start.y + offsetMm },
+            end: { x: w.end.x + offsetMm, y: w.end.y + offsetMm },
+            consolidatedGroupId: undefined,
+            lockedSegments: w.lockedSegments ? [...w.lockedSegments] : undefined,
+          };
+        });
+        const newOpenings: Opening[] = clipboard.openings
+          .filter((o) => wallIdMap.has(o.wallId))
+          .map((o) => ({
+            ...o,
+            id: uid('open'),
+            wallId: wallIdMap.get(o.wallId)!,
+          }));
+
+        const newBacksplashes: WallBacksplash[] = [];
+        const allCandidateWalls = [...lvl.walls, ...newWalls];
+        for (const b of clipboard.backsplashes) {
+          const remappedWallId = wallIdMap.get(b.wallId);
+          if (remappedWallId) {
+            newBacksplashes.push({
+              ...b,
+              id: uid('bs'),
+              wallId: remappedWallId,
+              corners: b.corners.map((c) => ({ ...c })) as WallBacksplash['corners'],
+              settings: b.settings ? { ...b.settings } : undefined,
+              patternOffsetMm: b.patternOffsetMm ? { ...b.patternOffsetMm } : undefined,
+            });
+          } else {
+            const hostWall = allCandidateWalls.find((w) => w.id === b.wallId);
+            if (!hostWall) continue;
+            const id = uid('bs');
+            newSelection.push({ kind: 'backsplash', id });
+            const maxU = Math.max(...b.corners.map((c) => c.u));
+            const du = maxU + 0.06 <= 1 ? 0.06 : -0.06;
+            newBacksplashes.push({
+              ...b,
+              id,
+              name: `${b.name} Copy`,
+              corners: b.corners.map((c) => ({
+                u: Math.max(0, Math.min(1, c.u + du)),
+                zMm: Math.max(0, Math.min(hostWall.heightMm, c.zMm)),
+              })) as WallBacksplash['corners'],
+              settings: b.settings ? { ...b.settings } : undefined,
+              patternOffsetMm: b.patternOffsetMm ? { ...b.patternOffsetMm } : undefined,
+            });
+          }
+        }
+
         const idMap = new Map<string, string>();
         for (const f of clipboard.furniture) {
           idMap.set(f.id, uid('furn'));
@@ -940,12 +1110,15 @@ export function usePlanState() {
         });
         return {
           ...lvl,
+          walls: [...lvl.walls, ...newWalls],
+          openings: [...lvl.openings, ...newOpenings],
+          backsplashes: [...(lvl.backsplashes ?? []), ...newBacksplashes],
           furniture: [...lvl.furniture, ...newFurn],
           people: [...lvl.people, ...newPeople],
           curtains: [...lvl.curtains, ...newCurtains],
           archElements: [...lvl.archElements, ...newArch],
         };
-      }, false, true, 'Paste Items');
+      }, clipboard.walls.length > 0, true, 'Paste Items');
       if (newSelection.length > 0) setSelection(newSelection);
     },
     [clipboard, updateActiveLevel]
@@ -1039,28 +1212,42 @@ export function usePlanState() {
             attachedT: undefined,
           };
         });
+      const wallIdMap = new Map<string, string>();
       const newWalls = lvl.walls
         .filter((w) => wIds.has(w.id))
         .map((w) => {
           const id = uid('wall');
+          wallIdMap.set(w.id, id);
           newSelection.push({ kind: 'wall', id });
           return {
             ...w,
             id,
             start: { x: w.start.x + 300, y: w.start.y + 300 },
             end: { x: w.end.x + 300, y: w.end.y + 300 },
+            consolidatedGroupId: undefined,
+            lockedSegments: w.lockedSegments ? [...w.lockedSegments] : undefined,
           };
         });
-      const newBacksplashes: WallBacksplash[] = (lvl.backsplashes ?? [])
-        .filter((b) => bIds.has(b.id))
-        .map((b) => {
+      const newBacksplashes: WallBacksplash[] = [];
+      for (const b of lvl.backsplashes ?? []) {
+        const dupHostWallId = wallIdMap.get(b.wallId);
+        if (dupHostWallId) {
+          newBacksplashes.push({
+            ...b,
+            id: uid('bs'),
+            wallId: dupHostWallId,
+            corners: b.corners.map((c) => ({ ...c })) as WallBacksplash['corners'],
+            settings: b.settings ? { ...b.settings } : undefined,
+            patternOffsetMm: b.patternOffsetMm ? { ...b.patternOffsetMm } : undefined,
+          });
+        } else if (bIds.has(b.id)) {
           const id = uid('bs');
           newSelection.push({ kind: 'backsplash', id });
           const hostWall = lvl.walls.find((w) => w.id === b.wallId);
           const wallH = hostWall?.heightMm ?? lvl.ceilingHeightMm;
           const maxU = Math.max(...b.corners.map((c) => c.u));
           const du = maxU + 0.06 <= 1 ? 0.06 : -0.06;
-          return {
+          newBacksplashes.push({
             ...b,
             id,
             name: `${b.name} Copy`,
@@ -1069,8 +1256,10 @@ export function usePlanState() {
               zMm: Math.max(0, Math.min(wallH, c.zMm)),
             })) as WallBacksplash['corners'],
             settings: b.settings ? { ...b.settings } : undefined,
-          };
-        });
+            patternOffsetMm: b.patternOffsetMm ? { ...b.patternOffsetMm } : undefined,
+          });
+        }
+      }
       return {
         ...lvl,
         walls: [...lvl.walls, ...newWalls],
@@ -1276,6 +1465,11 @@ export function usePlanState() {
             ...lvl,
             walls: res.walls,
             openings: res.openings ?? lvl.openings,
+            backsplashes: remapBacksplashesOnWallResize(
+              lvl.backsplashes ?? [],
+              lvl.walls,
+              res.walls
+            ),
           };
         },
         true,

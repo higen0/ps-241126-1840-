@@ -175,6 +175,20 @@ export function clearMemoryAssetCacheForTest(): void {
 export function stripInlineGlbForStorage(project: Project): Project {
   // Never store giant glbDataUrl blobs in localStorage when glbAssetId is available
   // (IndexedDB holds the binary payload; representation SVGs remain directly on each object).
+  const hasInlineTplGlb = (project.customLibrary ?? []).some((t) => Boolean(t.glbDataUrl));
+  const hasInlineFurnGlb = project.levels.some((lvl) =>
+    (lvl.furniture ?? []).some((f) => Boolean(f.glbDataUrl))
+  );
+  if (
+    project.embeddedAssets === undefined &&
+    !hasInlineTplGlb &&
+    !hasInlineFurnGlb &&
+    project.customLibrary !== undefined &&
+    project.levels.every((lvl) => lvl.furniture !== undefined)
+  ) {
+    return project;
+  }
+
   const stripFurn = (f: FurnitureInstance): FurnitureInstance => {
     if (!f.glbDataUrl) return f;
     const assetId = f.glbAssetId || putGlbAssetSync(f.glbDataUrl);
@@ -188,14 +202,34 @@ export function stripInlineGlbForStorage(project: Project): Project {
     return { ...rest, glbAssetId: assetId };
   };
 
+  let levelsChanged = false;
+  const nextLevels = hasInlineFurnGlb
+    ? project.levels.map((lvl) => {
+        const furn = lvl.furniture ?? [];
+        if (!furn.some((f) => Boolean(f.glbDataUrl))) {
+          if (lvl.furniture !== undefined) return lvl;
+          levelsChanged = true;
+          return { ...lvl, furniture: furn };
+        }
+        levelsChanged = true;
+        return {
+          ...lvl,
+          furniture: furn.map(stripFurn),
+        };
+      })
+    : project.levels.map((lvl) => {
+        if (lvl.furniture !== undefined) return lvl;
+        levelsChanged = true;
+        return { ...lvl, furniture: [] };
+      });
+
   return {
     ...project,
     embeddedAssets: undefined,
-    customLibrary: (project.customLibrary ?? []).map(stripTpl),
-    levels: project.levels.map((lvl) => ({
-      ...lvl,
-      furniture: (lvl.furniture ?? []).map(stripFurn),
-    })),
+    customLibrary: hasInlineTplGlb
+      ? (project.customLibrary ?? []).map(stripTpl)
+      : project.customLibrary ?? [],
+    levels: levelsChanged ? nextLevels : project.levels,
   };
 }
 

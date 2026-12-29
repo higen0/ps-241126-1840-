@@ -7,6 +7,7 @@ export type KeybindAction =
   | 'wall_arc'
   | 'split_wall'
   | 'chimney'
+  | 'backsplash'
   | 'door'
   | 'window'
   | 'arch'
@@ -29,7 +30,8 @@ export const DEFAULT_KEYBINDS: KeybindMap = {
   wall: 'w',
   wall_arc: 'q',
   split_wall: 'x',
-  chimney: 'b',
+  chimney: 'j',
+  backsplash: 'b',
   door: 'd',
   window: 'e',
   arch: 'c',
@@ -88,6 +90,12 @@ export const KEYBIND_DEFINITIONS: KeybindDefinition[] = [
     label: 'Place Chimney / Block',
     group: 'Drawing & Placement Tools',
     description: 'Create a structural cube/parallelepiped that attaches flush to walls',
+  },
+  {
+    action: 'backsplash',
+    label: 'Draw Backsplash (Wall View)',
+    group: 'Drawing & Placement Tools',
+    description: 'Click 4 corners A–D in Wall View to place a tiled wall backsplash area',
   },
   {
     action: 'door',
@@ -176,6 +184,7 @@ export const TOOL_TO_KEYBIND: Partial<Record<EditorTool, KeybindAction>> = {
   wall_arc: 'wall_arc',
   split_wall: 'split_wall',
   chimney: 'chimney',
+  backsplash: 'backsplash',
   door: 'door',
   window: 'window',
   arch: 'arch',
@@ -334,6 +343,19 @@ export const TOOL_TUTORIALS: ToolTutorial[] = [
       'In Cut-Through View, click an active wall or its exposed parallel face to place or adjust attached blocks.',
     ],
     tip: 'Attached chimneys participate in wall dimension chains and can be locked individually.',
+  },
+  {
+    id: 'backsplash',
+    keybindAction: 'backsplash',
+    title: 'Wall Backsplash Area (Wall View)',
+    category: 'Structure & Openings',
+    summary: 'Draw tiled backsplash regions between countertops and cabinets directly on Wall View elevations.',
+    steps: [
+      'Open Wall View, click Backsplash (or press B), and click 4 corners A, B, C, and D on the wall.',
+      'Points snap automatically to countertops, upper cabinets, wall boundaries, openings, and orthogonal guides.',
+      'Press Backspace to undo the last point, hold Shift for free placement, or press Esc to cancel.',
+    ],
+    tip: 'Backsplashes automatically clip around windows and doors and stay attached when the wall moves.',
   },
   {
     id: 'door',

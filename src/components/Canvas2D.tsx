@@ -15,6 +15,7 @@ import {
   RailingStyleId,
   SelectionTarget,
   Wall,
+  WallBacksplash,
 } from '../types/plan';
 import { applyRigidFurnitureGroupDelta2D } from '../utils/wallViewFurniture';
 import {
@@ -73,6 +74,7 @@ import {
   wallOffsets,
 } from '../utils/geometry';
 import {
+  remapBacksplashesOnWallResize,
   remapBacksplashesOnWallSplit,
   resolvePatternMetrics,
 } from '../utils/materialPattern';
@@ -197,6 +199,8 @@ type DragState =
       startClient: Point2D;
       detachSingle?: boolean;
       linkedEndpoints: Array<{ wallId: string; endpoint: 'start' | 'end' }>;
+      origWalls?: Wall[];
+      origBacksplashes?: WallBacksplash[];
       label: string;
     }
   | {
@@ -610,7 +614,9 @@ export const Canvas2D: React.FC<Canvas2DProps> = ({
                   w.id,
                   split.walls[0].id,
                   split.walls[1].id,
-                  split.tSplit
+                  split.tSplit,
+                  getWallArcLength(w),
+                  w.heightMm
                 );
                 break;
               }
@@ -1386,7 +1392,9 @@ export const Canvas2D: React.FC<Canvas2DProps> = ({
                 w.id,
                 split.walls[0].id,
                 split.walls[1].id,
-                split.tSplit
+                split.tSplit,
+                getWallArcLength(w),
+                w.heightMm
               );
               return {
                 ...lvl,
@@ -2167,11 +2175,17 @@ export const Canvas2D: React.FC<Canvas2DProps> = ({
             return { ...a, xMm: xf.xMm, yMm: xf.yMm, rotationDeg: xf.rotationDeg };
           });
           const nextFurniture = propagateWallAttachments(lvl.furniture, nextWalls, movedWallIds);
+          const nextBacksplashes = remapBacksplashesOnWallResize(
+            dragState.origBacksplashes ?? lvl.backsplashes ?? [],
+            dragState.origWalls ?? lvl.walls,
+            nextWalls
+          );
           return {
             ...lvl,
             walls: nextWalls,
             archElements: nextArch,
             furniture: nextFurniture,
+            backsplashes: nextBacksplashes,
           };
         },
         true,
@@ -3428,6 +3442,9 @@ export const Canvas2D: React.FC<Canvas2DProps> = ({
         if (s.kind === 'curtain') return Boolean(level.curtains.find((x) => x.id === s.id)?.locked);
         if (s.kind === 'person') return Boolean(level.people.find((x) => x.id === s.id)?.locked);
         if (s.kind === 'arch') return Boolean(level.archElements.find((x) => x.id === s.id)?.locked);
+        if (s.kind === 'backsplash') {
+          return Boolean((level.backsplashes ?? []).find((x) => x.id === s.id)?.locked);
+        }
         return false;
       };
 
@@ -3440,7 +3457,8 @@ export const Canvas2D: React.FC<Canvas2DProps> = ({
           s.kind === 'person' ||
           s.kind === 'curtain' ||
           s.kind === 'arch' ||
-          s.kind === 'wall'
+          s.kind === 'wall' ||
+          s.kind === 'backsplash'
       );
       const canMirror = activeSel.some(
         (s) =>
@@ -3532,6 +3550,7 @@ export const Canvas2D: React.FC<Canvas2DProps> = ({
       hasClipboard,
       isSelected,
       level.archElements,
+      level.backsplashes,
       level.curtains,
       level.furniture,
       level.openings,
@@ -3562,6 +3581,7 @@ export const Canvas2D: React.FC<Canvas2DProps> = ({
     const cIds = new Set(selection.filter((s) => s.kind === 'curtain').map((s) => s.id));
     const pIds = new Set(selection.filter((s) => s.kind === 'person').map((s) => s.id));
     const aIds = new Set(selection.filter((s) => s.kind === 'arch').map((s) => s.id));
+    const bIds = new Set(selection.filter((s) => s.kind === 'backsplash').map((s) => s.id));
     onUpdateLevel(
       (lvl) => ({
         ...lvl,
@@ -3571,6 +3591,9 @@ export const Canvas2D: React.FC<Canvas2DProps> = ({
         curtains: lvl.curtains.map((c) => (cIds.has(c.id) ? { ...c, locked: nextLocked } : c)),
         people: lvl.people.map((p) => (pIds.has(p.id) ? { ...p, locked: nextLocked } : p)),
         archElements: lvl.archElements.map((a) => (aIds.has(a.id) ? { ...a, locked: nextLocked } : a)),
+        backsplashes: (lvl.backsplashes ?? []).map((b) =>
+          bIds.has(b.id) ? { ...b, locked: nextLocked } : b
+        ),
       }),
       false,
       true,
@@ -4409,28 +4432,36 @@ export const Canvas2D: React.FC<Canvas2DProps> = ({
       const opUpdMap = new Map(res.openingUpdates.map((u) => [u.id, u.t]));
       const chimUpdMap = new Map(res.chimneyUpdates.map((u) => [u.id, u]));
       onUpdateLevel(
-        (lvl) => ({
-          ...lvl,
-          walls: lvl.walls.map((w) => {
+        (lvl) => {
+          const nextWalls = lvl.walls.map((w) => {
             const u = wallUpdMap.get(w.id);
             return u ? { ...w, start: u.start, end: u.end } : w;
-          }),
-          openings: lvl.openings.map((o) =>
-            opUpdMap.has(o.id) ? { ...o, t: opUpdMap.get(o.id)! } : o
-          ),
-          archElements: lvl.archElements.map((a) => {
-            const c = chimUpdMap.get(a.id);
-            return c
-              ? {
-                  ...a,
-                  attachedT: c.attachedT,
-                  xMm: c.xMm,
-                  yMm: c.yMm,
-                  rotationDeg: c.rotationDeg,
-                }
-              : a;
-          }),
-        }),
+          });
+          return {
+            ...lvl,
+            walls: nextWalls,
+            openings: lvl.openings.map((o) =>
+              opUpdMap.has(o.id) ? { ...o, t: opUpdMap.get(o.id)! } : o
+            ),
+            archElements: lvl.archElements.map((a) => {
+              const c = chimUpdMap.get(a.id);
+              return c
+                ? {
+                    ...a,
+                    attachedT: c.attachedT,
+                    xMm: c.xMm,
+                    yMm: c.yMm,
+                    rotationDeg: c.rotationDeg,
+                  }
+                : a;
+            }),
+            backsplashes: remapBacksplashesOnWallResize(
+              lvl.backsplashes ?? [],
+              lvl.walls,
+              nextWalls
+            ),
+          };
+        },
         true,
         true,
         'Resize Wall'
@@ -6611,6 +6642,118 @@ export const Canvas2D: React.FC<Canvas2DProps> = ({
                           );
                         })()}
 
+                        {(level.backsplashes ?? [])
+                          .filter((bs) => bs.wallId === wall.id && bs.visible !== false)
+                          .map((bs) => {
+                            let minU = 1;
+                            let maxU = 0;
+                            for (const c of bs.corners) {
+                              if (c.u < minU) minU = c.u;
+                              if (c.u > maxU) maxU = c.u;
+                            }
+                            minU = Math.max(0, Math.min(1, minU));
+                            maxU = Math.max(0, Math.min(1, maxU));
+                            if (maxU - minU <= 1e-4) return null;
+
+                            const { left: offL, right: offR } = wallOffsets(wall.thicknessMm, wall.alignment);
+                            const gapMm = Math.max(4, 3.2 / pxPerMm);
+                            const offsetMm = bs.face === 'left' ? offL + gapMm : offR - gapMm;
+                            const steps = wall.isCurved ? 12 : 1;
+                            const pts: Point2D[] = [];
+                            for (let si = 0; si <= steps; si++) {
+                              const u = minU + ((maxU - minU) * si) / steps;
+                              const { point, normal } = getWallCenterlinePoint(wall, u);
+                              pts.push({
+                                x: point.x + normal.x * offsetMm,
+                                y: point.y + normal.y * offsetMm,
+                              });
+                            }
+                            const bsSel = isSelected('backsplash', bs.id);
+                            const strokeColor = bsSel ? '#2563EB' : isBw ? '#111827' : '#0284C7';
+                            const strokeDash = isBw
+                              ? `${5 / pxPerMm} ${3.5 / pxPerMm}`
+                              : undefined;
+                            const ptsAttr = pts.map((p) => `${p.x},${p.y}`).join(' ');
+
+                            return (
+                              <g key={`plan_bs_${bs.id}`}>
+                                {pts.length === 2 ? (
+                                  <>
+                                    <line
+                                      x1={pts[0].x}
+                                      y1={pts[0].y}
+                                      x2={pts[1].x}
+                                      y2={pts[1].y}
+                                      stroke={strokeColor}
+                                      strokeWidth={(bsSel ? 2.4 : 1.7) / pxPerMm}
+                                      strokeLinecap="round"
+                                      strokeDasharray={strokeDash}
+                                      className="pointer-events-none"
+                                    />
+                                    <line
+                                      data-ctx-kind="backsplash"
+                                      data-ctx-id={bs.id}
+                                      data-testid={`plan-backsplash-${bs.id}`}
+                                      x1={pts[0].x}
+                                      y1={pts[0].y}
+                                      x2={pts[1].x}
+                                      y2={pts[1].y}
+                                      stroke="transparent"
+                                      strokeWidth={12 / pxPerMm}
+                                      strokeLinecap="round"
+                                      className="cursor-pointer"
+                                      onPointerDown={(e) => {
+                                        if (e.button === 1) return;
+                                        handleElementSelect(
+                                          e,
+                                          { kind: 'backsplash', id: bs.id },
+                                          bs.color
+                                        );
+                                      }}
+                                    >
+                                      <title>{bs.name || 'Backsplash'}</title>
+                                    </line>
+                                  </>
+                                ) : (
+                                  <>
+                                    <polyline
+                                      points={ptsAttr}
+                                      fill="none"
+                                      stroke={strokeColor}
+                                      strokeWidth={(bsSel ? 2.4 : 1.7) / pxPerMm}
+                                      strokeLinecap="round"
+                                      strokeLinejoin="round"
+                                      strokeDasharray={strokeDash}
+                                      className="pointer-events-none"
+                                    />
+                                    <polyline
+                                      data-ctx-kind="backsplash"
+                                      data-ctx-id={bs.id}
+                                      data-testid={`plan-backsplash-${bs.id}`}
+                                      points={ptsAttr}
+                                      fill="none"
+                                      stroke="transparent"
+                                      strokeWidth={12 / pxPerMm}
+                                      strokeLinecap="round"
+                                      strokeLinejoin="round"
+                                      className="cursor-pointer"
+                                      onPointerDown={(e) => {
+                                        if (e.button === 1) return;
+                                        handleElementSelect(
+                                          e,
+                                          { kind: 'backsplash', id: bs.id },
+                                          bs.color
+                                        );
+                                      }}
+                                    >
+                                      <title>{bs.name || 'Backsplash'}</title>
+                                    </polyline>
+                                  </>
+                                )}
+                              </g>
+                            );
+                          })}
+
                         {selected && !wall.isCurved && (() => {
                           const wFaces = resolveWallFaces(wall, level.rooms);
                           const { point: midPt, normal: midN } = getWallCenterlinePoint(wall, 0.5);
@@ -6718,6 +6861,8 @@ export const Canvas2D: React.FC<Canvas2DProps> = ({
                                       linkedEndpoints: detachSingle
                                         ? []
                                         : linked.map((l) => ({ wallId: l.wallId, endpoint: l.endpoint })),
+                                      origWalls: level.walls,
+                                      origBacksplashes: level.backsplashes ?? [],
                                       label: detachSingle ? 'Detach Wall Endpoint' : 'Move Corner',
                                     });
                                   }}
@@ -8433,7 +8578,15 @@ export const Canvas2D: React.FC<Canvas2DProps> = ({
               onUpdateLevel(
                 (lvl) => {
                   const healed = healNearWallGaps(lvl.walls, 260);
-                  return { ...lvl, walls: healed.walls };
+                  return {
+                    ...lvl,
+                    walls: healed.walls,
+                    backsplashes: remapBacksplashesOnWallResize(
+                      lvl.backsplashes ?? [],
+                      lvl.walls,
+                      healed.walls
+                    ),
+                  };
                 },
                 true,
                 true,

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useState } from 'react';
 import { Keyboard, MonitorCog, RotateCcw, Sliders, X } from 'lucide-react';
 import { GridSizeMm, ProjectSettings, UnitDisplay } from '../types/plan';
 import {
@@ -13,7 +13,9 @@ import type {
   ConcreteGraphicsPresetId,
   GraphicsSettings,
 } from '../utils/graphicsSettings';
-import { GraphicsSettingsPanel } from './GraphicsSettingsPanel';
+const GraphicsSettingsPanel = lazy(() =>
+  import('./GraphicsSettingsPanel').then((m) => ({ default: m.GraphicsSettingsPanel }))
+);
 
 interface SettingsModalProps {
   initialTab?: 'general' | 'keybinds' | 'graphics';
@@ -218,13 +220,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               ))}
             </>
           ) : tab === 'graphics' ? (
-            <GraphicsSettingsPanel
-              graphics={graphicsSettings}
-              onSelectPreset={onSelectGraphicsPreset}
-              onUpdateSetting={onUpdateGraphicsSettings}
-              onReset={onResetGraphicsSettings}
-              variant="modal"
-            />
+            <Suspense fallback={null}>
+              <GraphicsSettingsPanel
+                graphics={graphicsSettings}
+                onSelectPreset={onSelectGraphicsPreset}
+                onUpdateSetting={onUpdateGraphicsSettings}
+                onReset={onResetGraphicsSettings}
+                variant="modal"
+              />
+            </Suspense>
           ) : (
             <div className="space-y-4">
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">

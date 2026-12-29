@@ -7,6 +7,7 @@ import {
   Eye,
   EyeOff,
   Layers,
+  LayoutGrid,
   Link2,
   Map as MapIcon,
   Maximize2,
@@ -19,7 +20,9 @@ import {
 } from 'lucide-react';
 import {
   ArchElement,
+  BacksplashCorner,
   Curtain,
+  EditorTool,
   FurnitureInstance,
   Level,
   Opening,
@@ -28,6 +31,7 @@ import {
   ProjectSettings,
   SelectionTarget,
   Wall,
+  WallBacksplash,
 } from '../types/plan';
 import {
   buildWallDimensionChain,
@@ -78,6 +82,19 @@ import {
 } from '../utils/furnitureRepresentationSync';
 import { formatSmartMetric, uid } from '../utils/units';
 import { getEffectiveMaterialHex } from '../data/materials';
+import {
+  clampBacksplashCorner,
+  clampNum,
+  computeBacksplashMetrics,
+  ensureNonCrossingQuadCorners,
+  remapBacksplashesOnWallResize,
+  resolveBacksplashPatternOriginMm,
+  resolvePatternMetrics,
+  splitBacksplashAcrossConsolidatedSegments,
+  translateBacksplashCorners,
+  validateAndNormalizeBacksplashQuad,
+} from '../utils/materialPattern';
+import { VectorSurfacePatternDef } from '../utils/materialPatternSvg';
 import { CanvasContextMenu, ContextMenuState } from './CanvasContextMenu';
 import { classifyWheelGesture, computeAnchoredZoom } from '../utils/selectionNav';
 import {
@@ -94,6 +111,7 @@ import {
   buildConsolidatedWallRun,
   buildRoomWallSelectorEntries,
   clearWallConsolidation,
+  mapSegmentTToRunS,
   mapWallChimneysToRun,
   mapWallOpeningsToRun,
   resolveWallViewRoomId,
@@ -487,6 +505,9 @@ interface WallCutThroughViewerProps {
   level: Level;
   settings: ProjectSettings;
   selection: SelectionTarget[];
+  activeTool?: EditorTool;
+  onToolChange?: (tool: EditorTool) => void;
+  backsplashKeyLabel?: string;
   onSelect: (targets: SelectionTarget[]) => void;
   onUpdateLevel?: (
     updater: (lvl: Level) => Level,
@@ -556,12 +577,36 @@ type ElevDragState =
       ctrlToggleOnClick: boolean;
       origItemsMap: Map<string, WallViewGroupOrigItem>;
       label: string;
+    }
+  | {
+      kind: 'bs_move';
+      bsId: string;
+      startClientX: number;
+      startClientY: number;
+      origCorners: WallBacksplash['corners'];
+      origMinX: number;
+      origMaxX: number;
+      origMinZ: number;
+      origMaxZ: number;
+      label: string;
+    }
+  | {
+      kind: 'bs_corner';
+      bsId: string;
+      cornerIdx: 0 | 1 | 2 | 3;
+      startClientX: number;
+      startClientY: number;
+      origCorners: WallBacksplash['corners'];
+      label: string;
     };
 
 export const WallCutThroughViewer: React.FC<WallCutThroughViewerProps> = ({
   level,
   settings,
   selection,
+  activeTool = 'select',
+  onToolChange,
+  backsplashKeyLabel = 'B',
   onSelect,
   onUpdateLevel,
   onCommitDrag,
@@ -591,6 +636,25 @@ export const WallCutThroughViewer: React.FC<WallCutThroughViewerProps> = ({
   const [measureResult, setMeasureResult] = useState<{ start: ElevPoint; end: ElevPoint } | null>(
     null
   );
+  const [localBacksplashActive, setLocalBacksplashActive] = useState(false);
+  const isBacksplashActive = onToolChange ? activeTool === 'backsplash' : localBacksplashActive;
+  const setBacksplashActive = useCallback(
+    (next: boolean) => {
+      if (onToolChange) {
+        onToolChange(next ? 'backsplash' : 'select');
+      } else {
+        setLocalBacksplashActive(next);
+      }
+    },
+    [onToolChange]
+  );
+  const [backsplashDraftCorners, setBacksplashDraftCorners] = useState<ElevPoint[]>([]);
+  const [backsplashHoverSnap, setBacksplashHoverSnap] = useState<{
+    snap: WallViewSnapResult;
+    point: ElevPoint;
+    orthoAnchorX?: ElevPoint;
+    orthoAnchorZ?: ElevPoint;
+  } | null>(null);
   const [wallMapOpen, setWallMapOpen] = useState(true);
   const [selectorRoomId, setSelectorRoomId] = useState<string | null>(null);
   const emptySelectorCanGoBackRef = useRef(false);
@@ -690,7 +754,34 @@ export const WallCutThroughViewer: React.FC<WallCutThroughViewerProps> = ({
   } | null>(null);
 
   useEffect(() => {
+    const isEditableEl = (target: EventTarget | null) => {
+      const el = target as HTMLElement | null;
+      if (!el) return false;
+      const tag = el.tagName;
+      return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || el.isContentEditable;
+    };
     const onKeyDown = (e: KeyboardEvent) => {
+      if (isBacksplashActive && !isEditableEl(e.target)) {
+        if (e.key === 'Backspace') {
+          e.preventDefault();
+          e.stopPropagation();
+          setBacksplashDraftCorners((prev) => (prev.length > 0 ? prev.slice(0, -1) : prev));
+          return;
+        }
+        if (e.key === 'Enter' && backsplashDraftCorners.length < 4) {
+          e.preventDefault();
+          e.stopPropagation();
+          return;
+        }
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          e.stopPropagation();
+          setBacksplashDraftCorners([]);
+          setBacksplashHoverSnap(null);
+          setBacksplashActive(false);
+          return;
+        }
+      }
       if (e.key !== 'Escape') return;
       const active = elevDragRef.current;
       if (active) {
@@ -747,13 +838,16 @@ export const WallCutThroughViewer: React.FC<WallCutThroughViewerProps> = ({
     window.addEventListener('keydown', onKeyDown, true);
     return () => window.removeEventListener('keydown', onKeyDown, true);
   }, [
+    backsplashDraftCorners.length,
     clearSnapTween,
     dimsMenuOpen,
+    isBacksplashActive,
     measureActive,
     measureDraftStart,
     measureResult,
     onCancelDrag,
     placingChimney,
+    setBacksplashActive,
   ]);
 
   useEffect(() => {
@@ -768,6 +862,7 @@ export const WallCutThroughViewer: React.FC<WallCutThroughViewerProps> = ({
       if ((e.key === 'm' || e.key === 'M') && !e.ctrlKey && !e.metaKey && !e.altKey) {
         e.preventDefault();
         setPlacingChimney(false);
+        setBacksplashActive(false);
         setMeasureActive((v) => {
           const next = !v;
           if (!next) {
@@ -796,7 +891,7 @@ export const WallCutThroughViewer: React.FC<WallCutThroughViewerProps> = ({
       window.removeEventListener('keyup', onSpaceUp);
       window.removeEventListener('blur', onWindowBlur);
     };
-  }, []);
+  }, [setBacksplashActive]);
 
   useEffect(() => {
     if (!dimsMenuOpen) return;
@@ -1595,7 +1690,227 @@ export const WallCutThroughViewer: React.FC<WallCutThroughViewerProps> = ({
     setMeasureDraftStart(null);
     setMeasureHoverSnap(null);
     setMeasureResult(null);
+    setBacksplashDraftCorners([]);
+    setBacksplashHoverSnap(null);
   }, [targetWallGroupKey, viewedPhysicalSide]);
+
+  useEffect(() => {
+    if (!isBacksplashActive) {
+      setBacksplashDraftCorners([]);
+      setBacksplashHoverSnap(null);
+    } else {
+      setPlacingChimney(false);
+      setMeasureActive(false);
+      setMeasureDraftStart(null);
+      setMeasureHoverSnap(null);
+    }
+  }, [isBacksplashActive]);
+
+  const wallBacksplashes = useMemo(() => {
+    if (!targetWall || !wallMetrics) return [];
+    const list = (level.backsplashes ?? []).filter((b) => b.visible !== false);
+    const run = wallMetrics.consolidatedRun;
+    const segByWallId = run ? new Map(run.segments.map((s) => [s.wall.id, s])) : null;
+    const entries: Array<{
+      bs: WallBacksplash;
+      hostWall: Wall;
+      hostLenMm: number;
+      hostHeightMm: number;
+      canEdit: boolean;
+      svgPts: Array<{ x: number; y: number }>;
+      pointsStr: string;
+      metrics: ReturnType<typeof resolvePatternMetrics>;
+      dims: ReturnType<typeof computeBacksplashMetrics>;
+      originXMm: number;
+      originYMm: number;
+    }> = [];
+    for (const bs of list) {
+      let svgPts: Array<{ x: number; y: number }> | null = null;
+      let hostWall = targetWall;
+      let hostLenMm = wallMetrics.lenMm;
+      let hostHeightMm = Math.max(100, wallMetrics.heightMm);
+      if (segByWallId) {
+        const seg = segByWallId.get(bs.wallId);
+        if (!seg || bs.face !== seg.segPhysicalSide) continue;
+        hostWall = seg.wall;
+        hostLenMm = seg.lengthMm;
+        hostHeightMm = Math.max(100, seg.wall.heightMm);
+        svgPts = bs.corners.map((c) => {
+          const sMm = mapSegmentTToRunS(seg, c.u);
+          return {
+            x: mapX(sMm),
+            y: -clampNum(c.zMm, 0, hostHeightMm),
+          };
+        });
+      } else {
+        if (bs.wallId !== targetWall.id || bs.face !== viewedPhysicalSide) continue;
+        svgPts = bs.corners.map((c) => {
+          const sMm = clampNum(c.u, 0, 1) * wallMetrics.lenMm;
+          return {
+            x: mapX(sMm),
+            y: -clampNum(c.zMm, 0, hostHeightMm),
+          };
+        });
+      }
+      if (!svgPts) continue;
+      const metrics = resolvePatternMetrics(bs.material, {
+        color: bs.color,
+        secondaryColor: bs.secondaryColor,
+        textureScale: bs.textureScale,
+        textureRotDeg: bs.textureRotDeg,
+        settings: bs.settings,
+      });
+      const dims = computeBacksplashMetrics(bs.corners, hostLenMm);
+      const origin = resolveBacksplashPatternOriginMm(bs, hostLenMm, hostHeightMm);
+      let originXMm = origin.viewOriginXMm;
+      if (segByWallId) {
+        const svgXs = svgPts.map((p) => p.x);
+        const minSvgX = Math.min(...svgXs);
+        const maxSvgX = Math.max(...svgXs);
+        const mode = bs.patternOrigin ?? 'bottom';
+        const baseSvgX =
+          mode === 'corner_a'
+            ? svgPts[0].x
+            : mode === 'center'
+              ? (minSvgX + maxSvgX) / 2
+              : minSvgX;
+        originXMm = baseSvgX + origin.offsetXMm;
+      }
+      const originYMm = -origin.originZMm;
+      entries.push({
+        bs,
+        hostWall,
+        hostLenMm,
+        hostHeightMm,
+        canEdit: !bs.locked && !hostWall.locked,
+        svgPts,
+        pointsStr: svgPts.map((p) => `${p.x.toFixed(2)},${p.y.toFixed(2)}`).join(' '),
+        metrics,
+        dims,
+        originXMm,
+        originYMm,
+      });
+    }
+    return entries;
+  }, [level.backsplashes, mapX, targetWall, viewedPhysicalSide, wallMetrics]);
+
+  const isPointInSvgPoly = useCallback(
+    (px: number, py: number, pts: ReadonlyArray<{ x: number; y: number }>) => {
+      let inside = false;
+      for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) {
+        const xi = pts[i].x;
+        const yi = pts[i].y;
+        const xj = pts[j].x;
+        const yj = pts[j].y;
+        const intersect =
+          yi > py !== yj > py && px < ((xj - xi) * (py - yi)) / (yj - yi + 1e-9) + xi;
+        if (intersect) inside = !inside;
+      }
+      return inside;
+    },
+    []
+  );
+
+  const collectWallViewHitsAtPoint = useCallback(
+    (wx: number, wy: number): SelectionTarget[] => {
+      if (!wallMetrics) return [];
+      const hits: SelectionTarget[] = [];
+      const wz = -wy;
+
+      if (showObjects && wallElevFurnitureMeta) {
+        for (let i = wallElevFurnitureMeta.furnRects.length - 1; i >= 0; i--) {
+          const r = wallElevFurnitureMeta.furnRects[i];
+          if (!wallElevFurnitureMeta.interactiveIds.has(r.id)) continue;
+          if (wx >= r.leftX && wx <= r.rightX && wz >= r.zBottom && wz <= r.zTop) {
+            hits.push({ kind: 'furniture', id: r.id });
+          }
+        }
+      }
+
+      for (let i = wallMetrics.wallOpenings.length - 1; i >= 0; i--) {
+        const { op, leftS, rightS } = wallMetrics.wallOpenings[i];
+        const hw = level.walls.find((w) => w.id === op.wallId) ?? targetWall;
+        const h = Math.min(op.heightMm, (hw?.heightMm ?? wallMetrics.heightMm) - op.sillHeightMm);
+        const ox1 = Math.min(mapX(leftS), mapX(rightS));
+        const ox2 = Math.max(mapX(leftS), mapX(rightS));
+        if (wx >= ox1 && wx <= ox2 && wz >= op.sillHeightMm && wz <= op.sillHeightMm + h) {
+          hits.push({ kind: 'opening', id: op.id });
+        }
+      }
+
+      for (let i = wallMetrics.wallChimneys.length - 1; i >= 0; i--) {
+        const { el, leftS, rightS, effHeightMm } = wallMetrics.wallChimneys[i];
+        const cx1 = Math.min(mapX(leftS), mapX(rightS));
+        const cx2 = Math.max(mapX(leftS), mapX(rightS));
+        if (wx >= cx1 && wx <= cx2 && wz >= el.elevationMm && wz <= el.elevationMm + effHeightMm) {
+          hits.push({ kind: 'arch', id: el.id });
+        }
+      }
+
+      const insideOpening = hits.some((h) => h.kind === 'opening');
+      if (!insideOpening) {
+        for (let i = wallBacksplashes.length - 1; i >= 0; i--) {
+          const entry = wallBacksplashes[i];
+          if (isPointInSvgPoly(wx, wy, entry.svgPts)) {
+            hits.push({ kind: 'backsplash', id: entry.bs.id });
+          }
+        }
+      }
+
+      return hits;
+    },
+    [
+      isPointInSvgPoly,
+      level.walls,
+      mapX,
+      showObjects,
+      targetWall,
+      wallBacksplashes,
+      wallElevFurnitureMeta,
+      wallMetrics,
+    ]
+  );
+
+  const backsplashClipPathD = useMemo(() => {
+    if (!wallMetrics) return '';
+    const parts: string[] = [
+      `M 0 ${-wallMetrics.heightMm} H ${wallMetrics.lenMm} V 0 H 0 Z`,
+    ];
+    for (const { op, leftS, rightS } of wallMetrics.wallOpenings) {
+      const hostWall =
+        level.walls.find((wItem) => wItem.id === op.wallId) ?? targetWall;
+      const hostWallH = hostWall ? hostWall.heightMm : wallMetrics.heightMm;
+      const x1 = Math.min(mapX(leftS), mapX(rightS));
+      const x2 = Math.max(mapX(leftS), mapX(rightS));
+      const w = Math.max(40, x2 - x1);
+      const h = Math.min(op.heightMm, hostWallH - op.sillHeightMm);
+      const yTop = -(op.sillHeightMm + h);
+      const yBottom = -op.sillHeightMm;
+      const springDrop =
+        op.subtype === 'round_arch'
+          ? Math.min(w / 2, h * 0.72)
+          : op.subtype === 'pointed_arch'
+            ? Math.min(w * 0.65, h * 0.65)
+            : Math.min(w * 0.24, h * 0.35);
+      const ySpring = yTop + springDrop;
+      if (op.category === 'arch' && op.subtype === 'round_arch') {
+        parts.push(
+          `M ${x1} ${yBottom} L ${x1} ${ySpring} A ${w / 2} ${springDrop} 0 0 1 ${x2} ${ySpring} L ${x2} ${yBottom} Z`
+        );
+      } else if (op.category === 'arch' && op.subtype === 'pointed_arch') {
+        parts.push(
+          `M ${x1} ${yBottom} L ${x1} ${ySpring} Q ${x1} ${yTop + springDrop * 0.18} ${(x1 + x2) / 2} ${yTop} Q ${x2} ${yTop + springDrop * 0.18} ${x2} ${ySpring} L ${x2} ${yBottom} Z`
+        );
+      } else if (op.category === 'arch' && op.subtype === 'segmental_arch') {
+        parts.push(
+          `M ${x1} ${yBottom} L ${x1} ${ySpring} Q ${(x1 + x2) / 2} ${yTop - springDrop * 0.7} ${x2} ${ySpring} L ${x2} ${yBottom} Z`
+        );
+      } else {
+        parts.push(`M ${x1} ${yTop} H ${x2} V ${yBottom} H ${x1} Z`);
+      }
+    }
+    return parts.join(' ');
+  }, [level.walls, mapX, targetWall, wallMetrics]);
 
   // Baseboard non-door/non-chimney spans
   const baseboardSpans = useMemo(() => {
@@ -1766,6 +2081,183 @@ export const WallCutThroughViewer: React.FC<WallCutThroughViewerProps> = ({
     ]
   );
 
+  const resolveBacksplashHover = useCallback(
+    (clientX: number, clientY: number, shiftKey: boolean) => {
+      if (!wallMetrics || !wallViewSnapGeom) return null;
+      const wPt = screenToWorldElev(clientX, clientY);
+      const rawPt: ElevPoint = {
+        xMm: clampNum(wPt.x, 0, wallMetrics.lenMm),
+        zMm: Math.round(clampNum(-wPt.y, 0, wallMetrics.heightMm)),
+      };
+      const snap = snapWallViewMeasurementPoint(rawPt, wallViewSnapGeom, {
+        bypassSnap: shiftKey,
+        pointTolMm: Math.max(25, 16 / pxPerMm),
+        edgeTolMm: Math.max(18, 11 / pxPerMm),
+      });
+      let px = clampNum(snap.point.xMm, 0, wallMetrics.lenMm);
+      let pz = Math.round(clampNum(snap.point.zMm, 0, wallMetrics.heightMm));
+      let orthoAnchorX: ElevPoint | undefined;
+      let orthoAnchorZ: ElevPoint | undefined;
+
+      if (!shiftKey && backsplashDraftCorners.length > 0 && (snap.snappedKind === 'free' || snap.snappedKind === 'edge')) {
+        const orthoTol = Math.max(18, 12 / pxPerMm);
+        const anchors =
+          backsplashDraftCorners.length === 3
+            ? [backsplashDraftCorners[backsplashDraftCorners.length - 1], backsplashDraftCorners[0]]
+            : [backsplashDraftCorners[backsplashDraftCorners.length - 1]];
+        const xLockedByEdge =
+          snap.snappedKind === 'edge' && Math.abs(snap.point.xMm - rawPt.xMm) > 0.5;
+        const zLockedByEdge =
+          snap.snappedKind === 'edge' && Math.abs(snap.point.zMm - rawPt.zMm) > 0.5;
+
+        if (!xLockedByEdge) {
+          let bestDx = orthoTol + 1;
+          for (const a of anchors) {
+            const dx = Math.abs(px - a.xMm);
+            if (dx < bestDx) {
+              bestDx = dx;
+              orthoAnchorX = a;
+            }
+          }
+          if (orthoAnchorX) px = orthoAnchorX.xMm;
+        }
+        if (!zLockedByEdge) {
+          let bestDz = orthoTol + 1;
+          for (const a of anchors) {
+            const dz = Math.abs(pz - a.zMm);
+            if (dz < bestDz) {
+              bestDz = dz;
+              orthoAnchorZ = a;
+            }
+          }
+          if (orthoAnchorZ) pz = Math.round(orthoAnchorZ.zMm);
+        }
+      }
+
+      return {
+        snap,
+        point: {
+          xMm: clampNum(px, 0, wallMetrics.lenMm),
+          zMm: Math.round(clampNum(pz, 0, wallMetrics.heightMm)),
+        },
+        orthoAnchorX,
+        orthoAnchorZ,
+      };
+    },
+    [backsplashDraftCorners, pxPerMm, screenToWorldElev, wallMetrics, wallViewSnapGeom]
+  );
+
+  const handleBacksplashClick = useCallback(
+    (clientX: number, clientY: number, shiftKey: boolean) => {
+      if (!targetWall || !wallMetrics || !onUpdateLevel) return;
+      const resolved = resolveBacksplashHover(clientX, clientY, shiftKey);
+      if (!resolved) return;
+      setBacksplashHoverSnap(resolved);
+
+      if (backsplashDraftCorners.length < 3) {
+        setBacksplashDraftCorners((prev) => [...prev, resolved.point]);
+        return;
+      }
+
+      const candidatePts = [...backsplashDraftCorners, resolved.point];
+      const validation = validateAndNormalizeBacksplashQuad(
+        candidatePts,
+        wallMetrics.lenMm,
+        wallMetrics.heightMm
+      );
+      if (!validation.ok) {
+        onConstraintError?.(validation.error);
+        return;
+      }
+
+      const created: WallBacksplash[] = [];
+      if (wallMetrics.consolidatedRun) {
+        const runPts = validation.corners.map((c) => {
+          const xMm = c.u * wallMetrics.lenMm;
+          const sMm = isLeftView ? xMm : wallMetrics.lenMm - xMm;
+          return { sMm, zMm: c.zMm };
+        });
+        const splits = splitBacksplashAcrossConsolidatedSegments(
+          runPts,
+          wallMetrics.consolidatedRun.segments.map((seg) => ({
+            wallId: seg.wall.id,
+            face: seg.segPhysicalSide,
+            startRunS: seg.startRunS,
+            endRunS: seg.endRunS,
+            lengthMm: seg.lengthMm,
+            wallHeightMm: seg.wall.heightMm,
+            wallArcLenMm: Math.max(10, getWallArcLength(seg.wall)),
+            sameDir: seg.sameDir,
+          }))
+        );
+        if (splits.length === 0) {
+          onConstraintError?.('Backsplash must span at least 50 mm in both width and height.');
+          return;
+        }
+        splits.forEach((sp, idx) => {
+          created.push({
+            id: uid('bs'),
+            name: splits.length > 1 ? `Backsplash ${idx + 1}` : 'Backsplash',
+            wallId: sp.wallId,
+            face: sp.face,
+            corners: sp.corners,
+            material: 'subway_tile',
+            color: '#FFFFFF',
+            textureScale: 1,
+            textureRotDeg: 0,
+            visible: true,
+            locked: false,
+          });
+        });
+      } else {
+        const mappedCorners = (
+          isLeftView
+            ? validation.corners
+            : validation.corners.map((c) => ({ u: clampNum(1 - c.u, 0, 1), zMm: c.zMm }))
+        ) as WallBacksplash['corners'];
+        created.push({
+          id: uid('bs'),
+          name: 'Backsplash',
+          wallId: targetWall.id,
+          face: viewedPhysicalSide,
+          corners: mappedCorners,
+          material: 'subway_tile',
+          color: '#FFFFFF',
+          textureScale: 1,
+          textureRotDeg: 0,
+          visible: true,
+          locked: false,
+        });
+      }
+
+      onUpdateLevel(
+        (lvl) => ({
+          ...lvl,
+          backsplashes: [...(lvl.backsplashes ?? []), ...created],
+        }),
+        false,
+        true,
+        'Add Backsplash'
+      );
+      onSelect(created.map((b) => ({ kind: 'backsplash' as const, id: b.id })));
+      setBacksplashDraftCorners([]);
+      setBacksplashHoverSnap(null);
+      setBacksplashActive(false);
+    },
+    [
+      backsplashDraftCorners,
+      isLeftView,
+      onConstraintError,
+      onSelect,
+      onUpdateLevel,
+      resolveBacksplashHover,
+      setBacksplashActive,
+      targetWall,
+      viewedPhysicalSide,
+      wallMetrics,
+    ]
+  );
+
   // Commit inline dimension edits in Cut-Through
   const commitElevDimEdit = useCallback(() => {
     if (!editingDim || !targetWall || !onUpdateLevel) return;
@@ -1794,28 +2286,36 @@ export const WallCutThroughViewer: React.FC<WallCutThroughViewerProps> = ({
       const opUpdMap = new Map(res.openingUpdates.map((u) => [u.id, u.t]));
       const chimUpdMap = new Map(res.chimneyUpdates.map((u) => [u.id, u]));
       onUpdateLevel(
-        (lvl) => ({
-          ...lvl,
-          walls: lvl.walls.map((w) => {
+        (lvl) => {
+          const nextWalls = lvl.walls.map((w) => {
             const u = wallUpdMap.get(w.id);
             return u ? { ...w, start: u.start, end: u.end } : w;
-          }),
-          openings: lvl.openings.map((o) =>
-            opUpdMap.has(o.id) ? { ...o, t: opUpdMap.get(o.id)! } : o
-          ),
-          archElements: lvl.archElements.map((a) => {
-            const c = chimUpdMap.get(a.id);
-            return c
-              ? {
-                  ...a,
-                  attachedT: c.attachedT,
-                  xMm: c.xMm,
-                  yMm: c.yMm,
-                  rotationDeg: c.rotationDeg,
-                }
-              : a;
-          }),
-        }),
+          });
+          return {
+            ...lvl,
+            walls: nextWalls,
+            openings: lvl.openings.map((o) =>
+              opUpdMap.has(o.id) ? { ...o, t: opUpdMap.get(o.id)! } : o
+            ),
+            archElements: lvl.archElements.map((a) => {
+              const c = chimUpdMap.get(a.id);
+              return c
+                ? {
+                    ...a,
+                    attachedT: c.attachedT,
+                    xMm: c.xMm,
+                    yMm: c.yMm,
+                    rotationDeg: c.rotationDeg,
+                  }
+                : a;
+            }),
+            backsplashes: remapBacksplashesOnWallResize(
+              lvl.backsplashes ?? [],
+              lvl.walls,
+              nextWalls
+            ),
+          };
+        },
         true,
         true,
         'Resize Wall'
@@ -1834,10 +2334,20 @@ export const WallCutThroughViewer: React.FC<WallCutThroughViewerProps> = ({
         return;
       }
       onUpdateLevel(
-        (lvl) => ({
-          ...lvl,
-          walls: lvl.walls.map((w) => (w.id === targetWall.id ? { ...w, heightMm: nextMm } : w)),
-        }),
+        (lvl) => {
+          const nextWalls = lvl.walls.map((w) =>
+            w.id === targetWall.id ? { ...w, heightMm: nextMm } : w
+          );
+          return {
+            ...lvl,
+            walls: nextWalls,
+            backsplashes: remapBacksplashesOnWallResize(
+              lvl.backsplashes ?? [],
+              lvl.walls,
+              nextWalls
+            ),
+          };
+        },
         false,
         true,
         'Resize Wall Height'
@@ -2832,7 +3342,11 @@ export const WallCutThroughViewer: React.FC<WallCutThroughViewerProps> = ({
           {onUpdateLevel && (
             <button
               type="button"
-              onClick={() => setPlacingChimney((v) => !v)}
+              onClick={() => {
+                setBacksplashActive(false);
+                setMeasureActive(false);
+                setPlacingChimney((v) => !v);
+              }}
               title="Click on the exposed wall face to attach a Chimney / Block flush"
               className={`h-7 px-2 rounded border flex items-center gap-1 cursor-pointer font-medium ${
                 placingChimney
@@ -2842,6 +3356,31 @@ export const WallCutThroughViewer: React.FC<WallCutThroughViewerProps> = ({
             >
               <Plus className="w-3.5 h-3.5" />
               <span>{placingChimney ? 'Click Wall to Place' : 'Add Chimney'}</span>
+            </button>
+          )}
+          {onUpdateLevel && (
+            <button
+              type="button"
+              data-testid="wallview-backsplash-btn"
+              onClick={() => {
+                const next = !isBacksplashActive;
+                setPlacingChimney(false);
+                setMeasureActive(false);
+                setMeasureDraftStart(null);
+                setMeasureHoverSnap(null);
+                setBacksplashDraftCorners([]);
+                setBacksplashHoverSnap(null);
+                setBacksplashActive(next);
+              }}
+              title={`Draw Backsplash (${backsplashKeyLabel}) · Click 4 corners A, B, C, D on wall · Shift free`}
+              className={`h-7 px-2 rounded border flex items-center gap-1 cursor-pointer font-medium ${
+                isBacksplashActive
+                  ? 'border-blue-600 bg-blue-600 text-white'
+                  : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+              }`}
+            >
+              <LayoutGrid className="w-3.5 h-3.5" />
+              <span>{isBacksplashActive ? 'Drawing Backsplash' : 'Backsplash'}</span>
             </button>
           )}
           {/* Visibility Selector: Wall Only vs All Furniture in Front + Conditional Depth Effect Toggle */}
@@ -2920,6 +3459,7 @@ export const WallCutThroughViewer: React.FC<WallCutThroughViewerProps> = ({
             data-testid="wallview-measure-btn"
             onClick={() => {
               setPlacingChimney(false);
+              setBacksplashActive(false);
               setMeasureActive((v) => {
                 const next = !v;
                 if (!next) {
@@ -3044,7 +3584,7 @@ export const WallCutThroughViewer: React.FC<WallCutThroughViewerProps> = ({
         width={size.width}
         height={Math.max(200, size.height - 44)}
         className={`flex-1 block w-full ${
-          measureActive || placingChimney
+          measureActive || placingChimney || isBacksplashActive
             ? 'cursor-crosshair'
             : elevDrag?.kind === 'pan'
               ? 'cursor-grabbing'
@@ -3054,9 +3594,11 @@ export const WallCutThroughViewer: React.FC<WallCutThroughViewerProps> = ({
                   ? 'cursor-ew-resize'
                   : elevDrag?.kind === 'comp_v'
                     ? 'cursor-ns-resize'
-                    : elevDrag?.kind === 'comp_move'
-                      ? 'cursor-move'
-                      : 'cursor-grab active:cursor-grabbing'
+                    : elevDrag?.kind === 'bs_corner'
+                      ? 'cursor-crosshair'
+                      : elevDrag?.kind === 'comp_move' || elevDrag?.kind === 'bs_move'
+                        ? 'cursor-move'
+                        : 'cursor-grab active:cursor-grabbing'
         }`}
         onPointerDownCapture={(e) => {
           if (e.button === 1 || (spacePressed && e.button === 0)) {
@@ -3071,6 +3613,13 @@ export const WallCutThroughViewer: React.FC<WallCutThroughViewerProps> = ({
               origPanX: panOffsetPx.x,
               origPanY: panOffsetPx.y,
             });
+            return;
+          }
+          if (isBacksplashActive && e.button === 0 && wallViewSnapGeom) {
+            e.preventDefault();
+            e.stopPropagation();
+            if (contextMenu) setContextMenu(null);
+            handleBacksplashClick(e.clientX, e.clientY, e.shiftKey);
             return;
           }
           if (measureActive && e.button === 0 && wallViewSnapGeom) {
@@ -3095,11 +3644,30 @@ export const WallCutThroughViewer: React.FC<WallCutThroughViewerProps> = ({
               setMeasureResult({ start: measureDraftStart, end: snapped.point });
               setMeasureDraftStart(null);
             }
+            return;
+          }
+          if (!placingChimney && e.button === 0 && e.altKey) {
+            const wPt = screenToWorldElev(e.clientX, e.clientY);
+            const hits = collectWallViewHitsAtPoint(wPt.x, wPt.y);
+            if (hits.some((h) => h.kind === 'backsplash')) {
+              e.preventDefault();
+              e.stopPropagation();
+              if (contextMenu) setContextMenu(null);
+              const curIdx = hits.findIndex((h) =>
+                selection.some((s) => s.kind === h.kind && s.id === h.id)
+              );
+              const nextTarget =
+                curIdx >= 0
+                  ? hits[(curIdx + 1) % hits.length]
+                  : hits.find((h) => h.kind === 'backsplash')!;
+              onSelect([nextTarget]);
+            }
           }
         }}
         onContextMenu={(e) => {
           e.preventDefault();
           e.stopPropagation();
+          if (isBacksplashActive) return;
           const el = (e.target as Element | null)?.closest?.('[data-ctx-kind]');
           const kind = el?.getAttribute('data-ctx-kind') as SelectionTarget['kind'] | undefined;
           const id = el?.getAttribute('data-ctx-id') ?? undefined;
@@ -3121,6 +3689,7 @@ export const WallCutThroughViewer: React.FC<WallCutThroughViewerProps> = ({
             if (s.kind === 'opening') return Boolean(level.openings.find((o) => o.id === s.id)?.locked);
             if (s.kind === 'arch') return Boolean(level.archElements.find((a) => a.id === s.id)?.locked);
             if (s.kind === 'furniture') return Boolean(level.furniture.find((f) => f.id === s.id)?.locked);
+            if (s.kind === 'backsplash') return Boolean((level.backsplashes ?? []).find((b) => b.id === s.id)?.locked);
             return false;
           });
           let canConsolidateWalls = false;
@@ -3160,7 +3729,11 @@ export const WallCutThroughViewer: React.FC<WallCutThroughViewerProps> = ({
             clientY: e.clientY,
             isLocked,
             canDuplicate: activeSel.some(
-              (s) => s.kind === 'wall' || s.kind === 'arch' || s.kind === 'furniture'
+              (s) =>
+                s.kind === 'wall' ||
+                s.kind === 'arch' ||
+                s.kind === 'furniture' ||
+                s.kind === 'backsplash'
             ),
             canMirror: activeSel.some((s) => s.kind === 'opening' || s.kind === 'arch'),
             canRotate: activeSel.some((s) => s.kind === 'wall' || s.kind === 'arch'),
@@ -3189,6 +3762,11 @@ export const WallCutThroughViewer: React.FC<WallCutThroughViewerProps> = ({
           }
         }}
         onPointerMove={(e) => {
+          if (isBacksplashActive && !elevDrag && wallViewSnapGeom) {
+            const hovered = resolveBacksplashHover(e.clientX, e.clientY, e.shiftKey);
+            setBacksplashHoverSnap(hovered);
+            return;
+          }
           if (measureActive && !elevDrag && wallViewSnapGeom) {
             const wPt = screenToWorldElev(e.clientX, e.clientY);
             const snapped = snapWallViewMeasurementPoint(
@@ -3834,6 +4412,240 @@ export const WallCutThroughViewer: React.FC<WallCutThroughViewerProps> = ({
               false,
               false
             );
+            return;
+          }
+
+          if (elevDrag.kind === 'bs_move' || elevDrag.kind === 'bs_corner') {
+            const bs = (level.backsplashes ?? []).find((b) => b.id === elevDrag.bsId);
+            if (!bs) return;
+            const hostSeg = wallMetrics.consolidatedRun?.segments.find(
+              (s) => s.wall.id === bs.wallId
+            );
+            const hostWall = hostSeg?.wall ?? level.walls.find((w) => w.id === bs.wallId) ?? targetWall;
+            if (bs.locked || hostWall.locked) {
+              setCursorHint({
+                text: hostWall.locked ? 'Wall is locked' : 'Backsplash is locked',
+                tone: 'clash',
+              });
+              return;
+            }
+            const hostHeightMm = Math.max(100, hostWall.heightMm);
+            const hostLenMm = hostSeg ? hostSeg.lengthMm : wallMetrics.lenMm;
+            const hostArcLenMm = Math.max(10, getWallArcLength(hostWall));
+            const segXMin = hostSeg
+              ? Math.min(mapX(hostSeg.startRunS), mapX(hostSeg.endRunS))
+              : 0;
+            const segXMax = hostSeg
+              ? Math.max(mapX(hostSeg.startRunS), mapX(hostSeg.endRunS))
+              : wallMetrics.lenMm;
+
+            if (elevDrag.kind === 'bs_corner') {
+              const rawPt: ElevPoint = {
+                xMm: clampNum(wPt.x, segXMin, segXMax),
+                zMm: Math.round(clampNum(-wPt.y, 0, hostHeightMm)),
+              };
+              const snap =
+                snapEnabled && wallViewSnapGeom
+                  ? snapWallViewMeasurementPoint(rawPt, wallViewSnapGeom, {
+                      bypassSnap: false,
+                      pointTolMm: Math.max(25, 16 / pxPerMm),
+                      edgeTolMm: Math.max(18, 11 / pxPerMm),
+                    })
+                  : null;
+              let px = clampNum(snap ? snap.point.xMm : rawPt.xMm, segXMin, segXMax);
+              let pz = Math.round(clampNum(snap ? snap.point.zMm : rawPt.zMm, 0, hostHeightMm));
+              let orthoMatch = false;
+
+              if (snapEnabled && (!snap || snap.snappedKind === 'free' || snap.snappedKind === 'edge')) {
+                const orthoTol = Math.max(18, 12 / pxPerMm);
+                const cornerToSvg = (c: BacksplashCorner): ElevPoint => {
+                  const sMm = hostSeg
+                    ? mapSegmentTToRunS(hostSeg, c.u)
+                    : clampNum(c.u, 0, 1) * wallMetrics.lenMm;
+                  return {
+                    xMm: mapX(sMm),
+                    zMm: clampNum(c.zMm, 0, hostHeightMm),
+                  };
+                };
+                const adj1 = cornerToSvg(elevDrag.origCorners[(elevDrag.cornerIdx + 1) % 4]);
+                const adj2 = cornerToSvg(elevDrag.origCorners[(elevDrag.cornerIdx + 3) % 4]);
+                const opp = cornerToSvg(elevDrag.origCorners[(elevDrag.cornerIdx + 2) % 4]);
+                const anchors = [adj1, adj2, opp];
+                const xLockedByEdge =
+                  snap?.snappedKind === 'edge' && Math.abs(snap.point.xMm - rawPt.xMm) > 0.5;
+                const zLockedByEdge =
+                  snap?.snappedKind === 'edge' && Math.abs(snap.point.zMm - rawPt.zMm) > 0.5;
+
+                if (!xLockedByEdge) {
+                  let bestDx = orthoTol + 1;
+                  let snapXVal = px;
+                  for (const a of anchors) {
+                    const d = Math.abs(px - a.xMm);
+                    if (d < bestDx) {
+                      bestDx = d;
+                      snapXVal = a.xMm;
+                      orthoMatch = true;
+                    }
+                  }
+                  px = clampNum(snapXVal, segXMin, segXMax);
+                }
+                if (!zLockedByEdge) {
+                  let bestDz = orthoTol + 1;
+                  let snapZVal = pz;
+                  for (const a of anchors) {
+                    const d = Math.abs(pz - a.zMm);
+                    if (d < bestDz) {
+                      bestDz = d;
+                      snapZVal = a.zMm;
+                      orthoMatch = true;
+                    }
+                  }
+                  pz = Math.round(clampNum(snapZVal, 0, hostHeightMm));
+                }
+              }
+
+              const sRun = isLeftView ? px : wallMetrics.lenMm - px;
+              const localS = hostSeg
+                ? hostSeg.sameDir
+                  ? sRun - hostSeg.startRunS
+                  : hostSeg.endRunS - sRun
+                : sRun;
+              const newCorner = clampBacksplashCorner(
+                { u: clampNum(localS / hostArcLenMm, 0, 1), zMm: pz },
+                hostHeightMm
+              );
+              const candidate4 = elevDrag.origCorners.map((c, idx) =>
+                clampBacksplashCorner(idx === elevDrag.cornerIdx ? newCorner : c, hostHeightMm)
+              ) as WallBacksplash['corners'];
+              const nonCrossing = ensureNonCrossingQuadCorners(candidate4, hostLenMm).map((c) =>
+                clampBacksplashCorner(c, hostHeightMm)
+              ) as WallBacksplash['corners'];
+              const metrics = computeBacksplashMetrics(nonCrossing, hostLenMm);
+              let twiceArea = 0;
+              for (let i = 0; i < nonCrossing.length; i++) {
+                const a = nonCrossing[i];
+                const b = nonCrossing[(i + 1) % nonCrossing.length];
+                twiceArea += a.u * hostLenMm * b.zMm - b.u * hostLenMm * a.zMm;
+              }
+              if (metrics.widthMm < 50 || metrics.heightMm < 50 || Math.abs(twiceArea) < 500) {
+                setCursorHint({
+                  text: `Min size ${formatSmartMetric(50, settings.preferredUnit)}`,
+                  tone: 'clash',
+                });
+                return;
+              }
+              const snapLabel = snap?.label ?? (orthoMatch ? 'Ortho' : undefined);
+              elevDragMutatedRef.current = true;
+              setCursorHint({
+                text: `${formatSmartMetric(metrics.widthMm, settings.preferredUnit)} × ${formatSmartMetric(metrics.heightMm, settings.preferredUnit)}${snapLabel ? ` · ${snapLabel}` : ''}`,
+                tone: snapLabel ? 'snap' : 'neutral',
+              });
+              onUpdateLevel(
+                (lvl) => ({
+                  ...lvl,
+                  backsplashes: (lvl.backsplashes ?? []).map((b) =>
+                    b.id === elevDrag.bsId ? { ...b, corners: nonCrossing } : b
+                  ),
+                }),
+                false,
+                false
+              );
+              return;
+            }
+
+            // Body drag ('bs_move')
+            const startW = screenToWorldElev(elevDrag.startClientX, elevDrag.startClientY);
+            const minDx = segXMin - elevDrag.origMinX;
+            const maxDx = segXMax - elevDrag.origMaxX;
+            const minDz = -elevDrag.origMinZ;
+            const maxDz = hostHeightMm - elevDrag.origMaxZ;
+            let dx = clampNum(wPt.x - startW.x, minDx, maxDx);
+            let dz = clampNum(-wPt.y - -startW.y, minDz, maxDz);
+            let moveSnapLabel: string | undefined;
+
+            if (snapEnabled && wallViewSnapGeom) {
+              const tolX = Math.max(18, 12 / pxPerMm);
+              const tolZ = Math.max(18, 12 / pxPerMm);
+              const candMinX = elevDrag.origMinX + dx;
+              const candMaxX = elevDrag.origMaxX + dx;
+              const candMinZ = elevDrag.origMinZ + dz;
+              const candMaxZ = elevDrag.origMaxZ + dz;
+
+              let bestXDist = tolX + 1;
+              let bestDx = dx;
+              let xLabel: string | undefined;
+              const trySnapX = (edgeX: number, label: string) => {
+                for (const cand of [candMinX, candMaxX]) {
+                  const diff = edgeX - cand;
+                  const nextDx = dx + diff;
+                  if (Math.abs(diff) < bestXDist && nextDx >= minDx - 0.5 && nextDx <= maxDx + 0.5) {
+                    bestXDist = Math.abs(diff);
+                    bestDx = clampNum(nextDx, minDx, maxDx);
+                    xLabel = label;
+                  }
+                }
+              };
+              for (const ed of wallViewSnapGeom.edges) {
+                if (Math.abs(ed.x1 - ed.x2) < 2) trySnapX(ed.x1, ed.label);
+              }
+              for (const pt of wallViewSnapGeom.points) {
+                trySnapX(pt.xMm, pt.label);
+              }
+              dx = bestDx;
+
+              let bestZDist = tolZ + 1;
+              let bestDz = dz;
+              let zLabel: string | undefined;
+              const trySnapZ = (edgeZ: number, label: string) => {
+                for (const cand of [candMinZ, candMaxZ]) {
+                  const diff = edgeZ - cand;
+                  const nextDz = dz + diff;
+                  if (Math.abs(diff) < bestZDist && nextDz >= minDz - 0.5 && nextDz <= maxDz + 0.5) {
+                    bestZDist = Math.abs(diff);
+                    bestDz = clampNum(nextDz, minDz, maxDz);
+                    zLabel = label;
+                  }
+                }
+              };
+              for (const ed of wallViewSnapGeom.edges) {
+                if (Math.abs(ed.z1 - ed.z2) < 2) trySnapZ(ed.z1, ed.label);
+              }
+              for (const pt of wallViewSnapGeom.points) {
+                trySnapZ(pt.zMm, pt.label);
+              }
+              dz = bestDz;
+              moveSnapLabel = xLabel || zLabel;
+            }
+
+            const deltaS = isLeftView ? dx : -dx;
+            const localDeltaS = hostSeg && !hostSeg.sameDir ? -deltaS : deltaS;
+            const du = localDeltaS / hostArcLenMm;
+            const translated = ensureNonCrossingQuadCorners(
+              translateBacksplashCorners(
+                elevDrag.origCorners,
+                du,
+                Math.round(dz),
+                hostHeightMm
+              ).map((c) => clampBacksplashCorner(c, hostHeightMm)) as WallBacksplash['corners'],
+              hostLenMm
+            ).map((c) => clampBacksplashCorner(c, hostHeightMm)) as WallBacksplash['corners'];
+            const metrics = computeBacksplashMetrics(translated, hostLenMm);
+            elevDragMutatedRef.current = true;
+            setCursorHint({
+              text: `${formatSmartMetric(metrics.widthMm, settings.preferredUnit)} × ${formatSmartMetric(metrics.heightMm, settings.preferredUnit)}${moveSnapLabel ? ` · ${moveSnapLabel}` : ''}`,
+              tone: moveSnapLabel ? 'snap' : 'neutral',
+            });
+            onUpdateLevel(
+              (lvl) => ({
+                ...lvl,
+                backsplashes: (lvl.backsplashes ?? []).map((b) =>
+                  b.id === elevDrag.bsId ? { ...b, corners: translated } : b
+                ),
+              }),
+              false,
+              false
+            );
+            return;
           }
         }}
         onPointerUp={(e) => {
@@ -3909,6 +4721,23 @@ export const WallCutThroughViewer: React.FC<WallCutThroughViewerProps> = ({
           <clipPath id="cutthrough_occ_right">
             <rect x={-10000} y={-wallMetrics.heightMm - 1500} width={wallMetrics.lenMm + 10000} height={wallMetrics.heightMm + 1500} />
           </clipPath>
+          <clipPath id="wallview_backsplash_clip">
+            <path clipRule="evenodd" d={backsplashClipPathD} />
+          </clipPath>
+          {!isBw &&
+            wallBacksplashes.map(
+              (entry) =>
+                entry.metrics.hasPattern && (
+                  <VectorSurfacePatternDef
+                    key={`pat_def_${entry.bs.id}`}
+                    id={`wallview_bs_pat_${entry.bs.id}`}
+                    metrics={entry.metrics}
+                    isDarkSurface={settings.darkMode}
+                    originXMm={entry.originXMm}
+                    originYMm={entry.originYMm}
+                  />
+                )
+            )}
           {!isBw &&
             [0, 1, 2, 3, 4].map((bucket) => {
               const blurPx = [0.35, 0.85, 1.35, 1.85, 2.45][bucket];
@@ -4363,6 +5192,86 @@ export const WallCutThroughViewer: React.FC<WallCutThroughViewerProps> = ({
                 />
               )}
             </>
+          )}
+
+          {/* 3B. Wall-Attached Decorative Backsplashes (Clipped Around Openings) */}
+          {wallBacksplashes.length > 0 && (
+            <g data-testid="wallview-backsplashes" clipPath="url(#wallview_backsplash_clip)">
+              {wallBacksplashes.map(({ bs, canEdit, svgPts, pointsStr, metrics }) => {
+                const selected = isSelected('backsplash', bs.id);
+                const outlineStroke = selected
+                  ? '#2563EB'
+                  : isBw
+                    ? '#0F172A'
+                    : settings.darkMode
+                      ? '#94A3B8'
+                      : '#334155';
+                const outlineW = (selected ? 2.4 : isBw ? 1.35 : 1.1) / pxPerMm;
+                return (
+                  <g
+                    key={bs.id}
+                    data-testid={`wallview-backsplash-${bs.id}`}
+                    data-ctx-kind="backsplash"
+                    data-ctx-id={bs.id}
+                    onPointerDown={(e) => {
+                      if (contextMenu) setContextMenu(null);
+                      if (placingChimney || measureActive || isBacksplashActive || e.button !== 0 || spacePressed) {
+                        return;
+                      }
+                      e.stopPropagation();
+                      onSelect([{ kind: 'backsplash', id: bs.id }]);
+                      if (canEdit) {
+                        snapHysteresisRef.current = {};
+                        clearSnapTween();
+                        setCursorHint(null);
+                        elevDragMutatedRef.current = false;
+                        const xs = svgPts.map((p) => p.x);
+                        const zs = svgPts.map((p) => -p.y);
+                        setElevDrag({
+                          kind: 'bs_move',
+                          bsId: bs.id,
+                          startClientX: e.clientX,
+                          startClientY: e.clientY,
+                          origCorners: bs.corners.map((c) => ({ ...c })) as WallBacksplash['corners'],
+                          origMinX: Math.min(...xs),
+                          origMaxX: Math.max(...xs),
+                          origMinZ: Math.min(...zs),
+                          origMaxZ: Math.max(...zs),
+                          label: `Move ${bs.name}`,
+                        });
+                      }
+                    }}
+                    className={
+                      isBacksplashActive
+                        ? 'cursor-crosshair'
+                        : selected && canEdit
+                          ? 'cursor-move'
+                          : 'cursor-pointer'
+                    }
+                  >
+                    {!isBw && (
+                      <>
+                        <polygon points={pointsStr} fill={metrics.primaryHex} stroke="none" />
+                        {metrics.hasPattern && (
+                          <polygon
+                            points={pointsStr}
+                            fill={`url(#wallview_bs_pat_${bs.id})`}
+                            stroke="none"
+                            className="pointer-events-none"
+                          />
+                        )}
+                      </>
+                    )}
+                    <polygon
+                      points={pointsStr}
+                      fill="none"
+                      stroke={outlineStroke}
+                      strokeWidth={outlineW}
+                    />
+                  </g>
+                );
+              })}
+            </g>
           )}
 
           {/* 4. Wall-Attached & Parallel-Side Chimneys / Blocks */}
@@ -6167,6 +7076,269 @@ export const WallCutThroughViewer: React.FC<WallCutThroughViewerProps> = ({
               )}
             </g>
           )}
+
+          {/* 9. Interactive Backsplash Drawing Draft Overlay */}
+          {isBacksplashActive && (
+            <g data-testid="wallview-backsplash-draft" className="pointer-events-none">
+              {(() => {
+                const livePt = backsplashHoverSnap?.point ?? null;
+                const previewPts = livePt
+                  ? [...backsplashDraftCorners, livePt]
+                  : backsplashDraftCorners;
+                const cornerLabels = ['A', 'B', 'C', 'D'];
+                const fontSize = Math.max(68, Math.min(115, 10 / pxPerMm));
+                return (
+                  <>
+                    {/* Orthogonal alignment guides */}
+                    {backsplashHoverSnap?.orthoAnchorX && livePt && (
+                      <line
+                        x1={backsplashHoverSnap.orthoAnchorX.xMm}
+                        y1={-backsplashHoverSnap.orthoAnchorX.zMm}
+                        x2={livePt.xMm}
+                        y2={-livePt.zMm}
+                        stroke="#10B981"
+                        strokeOpacity={0.75}
+                        strokeWidth={1.1 / pxPerMm}
+                        strokeDasharray={`${5 / pxPerMm} ${3.5 / pxPerMm}`}
+                      />
+                    )}
+                    {backsplashHoverSnap?.orthoAnchorZ && livePt && (
+                      <line
+                        x1={backsplashHoverSnap.orthoAnchorZ.xMm}
+                        y1={-backsplashHoverSnap.orthoAnchorZ.zMm}
+                        x2={livePt.xMm}
+                        y2={-livePt.zMm}
+                        stroke="#10B981"
+                        strokeOpacity={0.75}
+                        strokeWidth={1.1 / pxPerMm}
+                        strokeDasharray={`${5 / pxPerMm} ${3.5 / pxPerMm}`}
+                      />
+                    )}
+
+                    {/* Polygon fill when 3+ vertices */}
+                    {previewPts.length >= 3 && (
+                      <polygon
+                        points={previewPts
+                          .map((p) => `${p.xMm.toFixed(1)},${(-p.zMm).toFixed(1)}`)
+                          .join(' ')}
+                        fill="#2563EB"
+                        fillOpacity={0.14}
+                        stroke="#2563EB"
+                        strokeWidth={1.7 / pxPerMm}
+                        strokeDasharray={`${6 / pxPerMm} ${4 / pxPerMm}`}
+                      />
+                    )}
+
+                    {/* Open polyline edges when < 3 vertices */}
+                    {previewPts.length === 2 && (
+                      <line
+                        x1={previewPts[0].xMm}
+                        y1={-previewPts[0].zMm}
+                        x2={previewPts[1].xMm}
+                        y2={-previewPts[1].zMm}
+                        stroke="#2563EB"
+                        strokeWidth={1.8 / pxPerMm}
+                        strokeDasharray={`${6 / pxPerMm} ${4 / pxPerMm}`}
+                      />
+                    )}
+
+                    {/* Placed corner markers A, B, C */}
+                    {backsplashDraftCorners.map((pt, idx) => (
+                      <g key={`bs_draft_pt_${idx}`} transform={`translate(${pt.xMm}, ${-pt.zMm})`}>
+                        <circle
+                          r={5 / pxPerMm}
+                          fill="#2563EB"
+                          stroke="#FFFFFF"
+                          strokeWidth={1.4 / pxPerMm}
+                        />
+                        <text
+                          x={8 / pxPerMm}
+                          y={-8 / pxPerMm}
+                          fontSize={fontSize}
+                          fontFamily="Inter, system-ui, sans-serif"
+                          fontWeight={700}
+                          fill="#2563EB"
+                        >
+                          {cornerLabels[idx]}
+                        </text>
+                      </g>
+                    ))}
+
+                    {/* Live cursor snap target + next corner badge */}
+                    {backsplashHoverSnap && livePt && (
+                      <g transform={`translate(${livePt.xMm}, ${-livePt.zMm})`}>
+                        <circle
+                          r={6.5 / pxPerMm}
+                          fill={
+                            backsplashHoverSnap.snap.snappedKind === 'free' &&
+                            !backsplashHoverSnap.orthoAnchorX &&
+                            !backsplashHoverSnap.orthoAnchorZ
+                              ? 'rgba(37,99,235,0.16)'
+                              : 'rgba(16,185,129,0.22)'
+                          }
+                          stroke={
+                            backsplashHoverSnap.snap.snappedKind === 'free' &&
+                            !backsplashHoverSnap.orthoAnchorX &&
+                            !backsplashHoverSnap.orthoAnchorZ
+                              ? '#2563EB'
+                              : '#10B981'
+                          }
+                          strokeWidth={1.8 / pxPerMm}
+                        />
+                        <text
+                          x={10 / pxPerMm}
+                          y={-10 / pxPerMm}
+                          fontSize={fontSize * 0.92}
+                          fontFamily="Inter, system-ui, sans-serif"
+                          fontWeight={600}
+                          fill={
+                            backsplashHoverSnap.snap.snappedKind !== 'free' ||
+                            backsplashHoverSnap.orthoAnchorX ||
+                            backsplashHoverSnap.orthoAnchorZ
+                              ? '#059669'
+                              : '#2563EB'
+                          }
+                        >
+                          {`${cornerLabels[backsplashDraftCorners.length] ?? 'D'}${
+                            backsplashHoverSnap.snap.label
+                              ? ` · ${backsplashHoverSnap.snap.label}`
+                              : backsplashHoverSnap.orthoAnchorX || backsplashHoverSnap.orthoAnchorZ
+                                ? ' · Ortho'
+                                : ''
+                          }`}
+                        </text>
+                      </g>
+                    )}
+                  </>
+                );
+              })()}
+            </g>
+          )}
+
+          {/* 9B. Selected Backsplash Selection Outline, A-D Corner Handles & Live Dimensions */}
+          {!isBacksplashActive &&
+            !measureActive &&
+            wallBacksplashes.some((entry) => isSelected('backsplash', entry.bs.id)) && (
+              <g data-testid="wallview-backsplash-handles">
+                {wallBacksplashes.map(({ bs, canEdit, svgPts, pointsStr, dims }) => {
+                  if (!isSelected('backsplash', bs.id)) return null;
+                  const cx = svgPts.reduce((s, p) => s + p.x, 0) / 4;
+                  const cy = svgPts.reduce((s, p) => s + p.y, 0) / 4;
+                  const minY = Math.min(...svgPts.map((p) => p.y));
+                  const cornerLabels = ['A', 'B', 'C', 'D'];
+                  const fontSize = Math.max(66, Math.min(110, 9.5 / pxPerMm));
+                  const isDraggingThis =
+                    (elevDrag?.kind === 'bs_move' || elevDrag?.kind === 'bs_corner') &&
+                    elevDrag.bsId === bs.id;
+                  const dimText = `${formatSmartMetric(dims.widthMm, settings.preferredUnit)} × ${formatSmartMetric(dims.heightMm, settings.preferredUnit)}`;
+                  const dimPillW = Math.max(fontSize * 3.0, dimText.length * fontSize * 0.62 + 44);
+                  const dimPillH = fontSize * 1.42;
+
+                  return (
+                    <g key={`bs_sel_overlay_${bs.id}`}>
+                      <polygon
+                        points={pointsStr}
+                        fill="none"
+                        stroke="#2563EB"
+                        strokeWidth={2 / pxPerMm}
+                        strokeDasharray={canEdit ? undefined : `${6 / pxPerMm} ${4 / pxPerMm}`}
+                        className="pointer-events-none"
+                      />
+                      {(isDraggingThis || showRoomWallDims) && (
+                        <g
+                          transform={`translate(${cx}, ${minY - 14 / pxPerMm})`}
+                          className="pointer-events-none"
+                        >
+                          <rect
+                            x={-dimPillW / 2}
+                            y={-dimPillH / 2}
+                            width={dimPillW}
+                            height={dimPillH}
+                            rx={dimPillH * 0.25}
+                            fill={isDraggingThis ? '#2563EB' : '#0F172A'}
+                            fillOpacity={isDraggingThis ? 0.96 : 0.82}
+                          />
+                          <text
+                            x={0}
+                            y={fontSize * 0.35}
+                            textAnchor="middle"
+                            fontSize={fontSize}
+                            fontFamily="JetBrains Mono, monospace"
+                            fontWeight={600}
+                            fill="#FFFFFF"
+                          >
+                            {dimText}
+                          </text>
+                        </g>
+                      )}
+                      {canEdit &&
+                        svgPts.map((pt, idx) => {
+                          const vx = pt.x - cx;
+                          const vy = pt.y - cy;
+                          const vLen = Math.hypot(vx, vy) || 1;
+                          const lx = pt.x + (vx / vLen) * (14 / pxPerMm);
+                          const ly = pt.y + (vy / vLen) * (14 / pxPerMm);
+                          return (
+                            <g
+                              key={`bs_h_${bs.id}_${idx}`}
+                              data-testid={`wallview-backsplash-handle-${bs.id}-${idx}`}
+                              onPointerDown={(e) => {
+                                if (
+                                  e.button !== 0 ||
+                                  spacePressed ||
+                                  isBacksplashActive ||
+                                  measureActive ||
+                                  placingChimney
+                                ) {
+                                  return;
+                                }
+                                e.stopPropagation();
+                                if (contextMenu) setContextMenu(null);
+                                snapHysteresisRef.current = {};
+                                clearSnapTween();
+                                setCursorHint(null);
+                                elevDragMutatedRef.current = false;
+                                setElevDrag({
+                                  kind: 'bs_corner',
+                                  bsId: bs.id,
+                                  cornerIdx: idx as 0 | 1 | 2 | 3,
+                                  startClientX: e.clientX,
+                                  startClientY: e.clientY,
+                                  origCorners: bs.corners.map((c) => ({ ...c })) as WallBacksplash['corners'],
+                                  label: `Resize ${bs.name}`,
+                                });
+                              }}
+                              style={{ cursor: 'crosshair' }}
+                            >
+                              <circle cx={pt.x} cy={pt.y} r={16 / pxPerMm} fill="transparent" />
+                              <circle
+                                cx={pt.x}
+                                cy={pt.y}
+                                r={5.5 / pxPerMm}
+                                fill="#FFFFFF"
+                                stroke="#2563EB"
+                                strokeWidth={1.8 / pxPerMm}
+                              />
+                              <text
+                                x={lx}
+                                y={ly + fontSize * 0.35}
+                                textAnchor="middle"
+                                fontSize={fontSize * 0.92}
+                                fontFamily="Inter, system-ui, sans-serif"
+                                fontWeight={700}
+                                fill="#1D4ED8"
+                                className="pointer-events-none"
+                              >
+                                {cornerLabels[idx]}
+                              </text>
+                            </g>
+                          );
+                        })}
+                    </g>
+                  );
+                })}
+              </g>
+            )}
         </g>
       </svg>
 
@@ -6192,6 +7364,29 @@ export const WallCutThroughViewer: React.FC<WallCutThroughViewerProps> = ({
           >
             <X className="w-2.5 h-2.5" />
             <span>Done</span>
+          </button>
+        </div>
+      )}
+
+      {isBacksplashActive && (
+        <div
+          data-testid="wallview-backsplash-banner"
+          className="absolute top-14 left-1/2 -translate-x-1/2 z-20 flex items-center gap-2 px-3 py-1 rounded bg-white/95 dark:bg-slate-900/95 border border-slate-200 dark:border-slate-700 shadow-sm text-[11px] text-slate-700 dark:text-slate-200"
+        >
+          <span>
+            {`Backsplash: Click corner ${['A', 'B', 'C', 'D'][backsplashDraftCorners.length] ?? 'D'} (${backsplashDraftCorners.length}/4) · Hold Shift for free placement · Backspace undo · Esc cancel`}
+          </span>
+          <button
+            type="button"
+            onClick={() => {
+              setBacksplashDraftCorners([]);
+              setBacksplashHoverSnap(null);
+              setBacksplashActive(false);
+            }}
+            className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-[10px] font-medium text-slate-600 dark:text-slate-300 cursor-pointer"
+          >
+            <X className="w-2.5 h-2.5" />
+            <span>Cancel</span>
           </button>
         </div>
       )}
@@ -6314,6 +7509,7 @@ export const WallCutThroughViewer: React.FC<WallCutThroughViewerProps> = ({
           const oIds = new Set(selection.filter((s) => s.kind === 'opening').map((s) => s.id));
           const aIds = new Set(selection.filter((s) => s.kind === 'arch').map((s) => s.id));
           const fIds = new Set(selection.filter((s) => s.kind === 'furniture').map((s) => s.id));
+          const bIds = new Set(selection.filter((s) => s.kind === 'backsplash').map((s) => s.id));
           onUpdateLevel(
             (lvl) => ({
               ...lvl,
@@ -6321,6 +7517,9 @@ export const WallCutThroughViewer: React.FC<WallCutThroughViewerProps> = ({
               openings: lvl.openings.map((o) => (oIds.has(o.id) ? { ...o, locked: nextLocked } : o)),
               archElements: lvl.archElements.map((a) => (aIds.has(a.id) ? { ...a, locked: nextLocked } : a)),
               furniture: lvl.furniture.map((f) => (fIds.has(f.id) ? { ...f, locked: nextLocked } : f)),
+              backsplashes: (lvl.backsplashes ?? []).map((b) =>
+                bIds.has(b.id) ? { ...b, locked: nextLocked } : b
+              ),
             }),
             false,
             true,
